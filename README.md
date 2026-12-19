@@ -186,6 +186,7 @@ Kiri's own commands:
 | `kiri start` | Start Kiri again after a Stop, as Start in the window does |
 | `kiri k8s start \| stop \| status [--json] \| delete` | A single-node Kubernetes cluster |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Linux machines |
+| `kiri debug CONTAINER \| IMAGE \| k8s://POD \| k8s://NAMESPACE/POD[/CONTAINER] [-- CMD...]` | A toolbox shell beside a container or pod, or in an image, also a distroless or stopped one; `pkg install` adds tools, and a missing command offers its package |
 | `kiri share PORT\|CONTAINER [--name N]` | Share a local port or container on the internet |
 | `kiri import [orbstack \| desktop-linux]` | Bring images, volumes and containers over (macOS and Windows) |
 | `kiri domains [set --http N --https N \| reset] [--json]` | The ports local domains answer on |

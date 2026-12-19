@@ -182,6 +182,7 @@ Kiri 自有命令：
 | `kiri start` | 在 Stop 之后重新启动 Kiri，等同于窗口中的 Start |
 | `kiri k8s start \| stop \| status [--json] \| delete` | 单节点 Kubernetes 集群 |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Linux 虚拟机 |
+| `kiri debug CONTAINER \| IMAGE \| k8s://POD \| k8s://NAMESPACE/POD[/CONTAINER] [-- CMD...]` | 在容器或 Pod 旁，或在镜像里打开带工具的 shell，distroless 或已停止的容器也可以；`pkg install` 可安装更多工具，输入缺少的命令时会提示安装对应的包 |
 | `kiri share PORT\|CONTAINER [--name N]` | 将本地端口或容器分享到互联网 |
 | `kiri import [orbstack \| desktop-linux]` | 迁移镜像、卷和容器（macOS 和 Windows） |
 | `kiri domains [set --http N --https N \| reset] [--json]` | 本地域名监听的端口 |

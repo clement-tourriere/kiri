@@ -44,7 +44,7 @@ mod fontconfig;
 // Linux only (WSL's end of kiri-win's proxy relay); its tests run anywhere.
 #[cfg(unix)]
 mod hostrelay;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
@@ -60,6 +60,9 @@ mod daemon_time;
 mod daemon {
     pub(crate) use super::daemon_time as time;
 }
+// `kiri debug`: a toolbox shell beside a container or a pod.
+#[cfg(any(unix, windows))]
+mod debug;
 #[cfg(unix)]
 mod diag;
 #[cfg(any(unix, windows))]
@@ -158,6 +161,10 @@ mod version;
 const USAGE_LINES: &[&str] = &[
     "usage: kiri COMMAND          docker's commands, on Kiri: kiri run, ps, exec,",
     "                             logs, stop, rm, images, pull, build, compose…",
+    #[cfg(any(unix, windows))]
+    "       kiri debug [--tools NAME] CONTAINER|IMAGE [-- CMD...]   a toolbox shell beside a container or in an image, also a distroless or stopped one",
+    #[cfg(any(unix, windows))]
+    "       kiri debug k8s://POD | k8s://NAMESPACE/POD[/CONTAINER] [-- CMD...]   the same for a pod",
     "       kiri start                 start Kiri after a Stop (the window's Start)",
     "       kiri engine start | stop | restart | status [--json]   start, stop, restart or inspect Kiri's engine",
     #[cfg(unix)]
@@ -342,6 +349,8 @@ enum Command<'a> {
     Docker(&'a [String]),
     #[cfg(windows)]
     Wsl(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Debug(&'a [String]),
     /// `kiri star-prompt off|on`: whether the window may ask for a star.
     StarPrompt(bool),
     StarPromptInvalid,
@@ -440,6 +449,8 @@ impl<'a> Command<'a> {
             Some("builder") if builderswitch::parse(&args[1..]).is_some() => Some(Command::Builder(&args[1..])),
             #[cfg(any(unix, windows))]
             Some("forge") => Some(Command::Forge(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("debug") => Some(Command::Debug(&args[1..])),
             #[cfg(any(unix, windows))]
             Some(c) if docker::handles(c) => Some(Command::Docker(args)),
             // Windows: the engine's commands, by the `kiri` in WSL.
@@ -732,6 +743,9 @@ fn main() -> ExitCode {
         }
         #[cfg(windows)]
         Some(Command::Wsl(all)) => wsl::run(all),
+        // Its exit code is the shell's, 125 for its own failures.
+        #[cfg(any(unix, windows))]
+        Some(Command::Debug(rest)) => std::process::exit(debug::run(rest)),
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
@@ -900,7 +914,7 @@ mod tests {
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
         let cmds = advertised_subcommands(&help);
-        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
+        for common in ["COMMAND", "debug", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
             assert!(cmds.contains(&common), "help missing `{common}`:\n{help}");
         }
         assert!(help.contains("kiri storage [status | reclaim]"), "help missing `kiri storage`:\n{help}");
@@ -1179,7 +1193,7 @@ mod tests {
         }
         #[cfg(any(unix, windows))]
         {
-            subcommands.extend([&["builder"][..], &["forge"]]);
+            subcommands.extend([&["builder"][..], &["forge"], &["debug"]]);
         }
         #[cfg(unix)]
         {

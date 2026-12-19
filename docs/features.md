@@ -184,6 +184,95 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   either keep the window hidden or free its page's memory until opened again
 - **Kubernetes**: `kiri k8s start` — a single-node k3s cluster in one
   container, ready in ~20 s, as the `kiri` kubectl context
+- **Debugging**: `kiri debug CONTAINER|IMAGE [-- CMD...]` — a shell with tools
+  beside a container or in an image, also one with no shell of its own
+  (distroless, scratch). The shell runs as root in a second container, starts
+  in `/target` (the target's root filesystem; a command after `--` starts in the
+  toolbox's own folder), and is removed when the session ends.
+  `in-target CMD...` runs one of the target's own programs, in its root and
+  with its environment, without `SYS_PTRACE` and `SYS_CHROOT`. `in-target ./x`
+  finds `x` in the folder you are in under `/target`; the program itself starts
+  in `/`.
+  - A name is a container's first, else a local image's, else it is pulled as
+    an image; `container://NAME` and `image://REF` say which. Another
+    architecture's image opens too; its own programs need emulation to run.
+  - A running or paused container is joined: the shell sees its processes and
+    network, and changes in `/target` are the container's own.
+  - A created, exited or restarting one is never started: the shell gets a
+    snapshot of its filesystem, with its volumes read-only and no network;
+    changes are discarded. So does one that stops or restarts before the shell
+    can join it, as in a crash loop. When one volume can't be mounted (a bind
+    mount whose source is gone), all of them are left out, and the session
+    says so.
+  - An image never runs its entrypoint, whatever its user: the shell gets a
+    container of it that only waits, so changes are discarded and the image is
+    as it was.
+  - What holds a stopped container or an image open is the busybox of Kiri's
+    own toolbox, so both need it, also with `--toolbox`.
+  - `kiri debug k8s://POD | k8s://NAMESPACE/POD[/CONTAINER]` does the same in
+    Kiri's cluster with an ephemeral container, which ends with the session
+    and which Kubernetes keeps in the pod's record until the pod goes. It
+    follows the pod's security context, so it may not be root, and a pod with
+    `runAsNonRoot` and no `runAsUser` refuses a root toolbox.
+
+  The toolbox is Kiri's own, made on the engine the first time from Alpine's
+  release (checked against a pinned SHA-256) and Alpine's signed packages:
+  bash, curl, strace, tcpdump, dig, less, jq, ps, ss, lsof, htop, nano, vi,
+  file, socat and mise (about 33 MB to download from dl-cdn.alpinelinux.org,
+  84 MB stored as `kiri.invalid/debug-toolbox`). After that it works
+  offline; `--rebuild` makes it anew, with Alpine's latest fixes.
+  - `pkg install NAME[@VERSION]` adds a tool in the session, from
+    [mise](https://mise.jdx.dev) where it has a build that runs on Alpine,
+    else from Alpine's packages (`psql`, `redis-cli`, `nvim`...), and says
+    which. A command's name finds its package (`dig` is in `bind-tools`). A
+    version mise can't give is an error. mise only fetches programs that come
+    ready to run (of the languages it knows by itself: node, python, go, bun
+    and zig): what it would build, or install through another installer
+    (cargo, npm, pipx, rustup, asdf, vfox...), comes from Alpine or not at all.
+    Also `pkg remove`, `list` and `help`. GitHub limits how many downloads an
+    address makes without an account; past that, `pkg` falls back to Alpine's
+    package.
+  - A command that isn't there offers its package, then runs as typed:
+    ```
+    $ ncdu /target
+    kiri: ncdu is not installed. Install it (Alpine package ncdu)? [Y/n]
+    ```
+    It asks only at the session shell's prompt: a script, a pipe or a command
+    after `--` just fails. A command the target has is pointed to instead
+    (`in-target`). Looking it up needs no network; installing does, unless
+    the volume has the package already. `unset -f command_not_found_handle`
+    turns it off for the session, `touch /kiri-tools/no-offer` for good.
+  - What mise installs is kept for later sessions, in the volume
+    `kiri-debug-tools`; Alpine's packages last one session.
+    `kiri volume rm kiri-debug-tools` resets it. Its `bin` comes last in
+    `PATH`, so a tool there never replaces one of the toolbox's own.
+  - `--tools NAME[@VERSION]` (once per tool) installs before the session, on
+    the default network, so it also serves a target with none.
+  - mise never reads the target's `mise.toml`, `.tool-versions` or the like.
+  - A privileged target, or one with `SYS_PTRACE`, `SYS_ADMIN` or `ALL` added,
+    could reach into the session: it gets no tools volume, `pkg` installs for
+    that session only, and `--tools` is refused. Only what the target was
+    created with is looked at: a `docker exec --privileged` into it isn't seen.
+  - In a pod, `pkg` uses the pod's network and lasts the session; `--tools`
+    is not for pods.
+
+  With Kiri's toolbox, a hostile target's programs run by `in-target` can't
+  reach into the session or the tools volume, but they share your terminal: on
+  a Linux kernel that still allows `TIOCSTI` (before 6.2, or with
+  `dev.tty.legacy_tiocsti=1`; Kiri's own VM has it off) they can type into the
+  session's shell. A link under `/target` resolves in the toolbox, so think
+  before writing through one.
+
+  What a killed session leaves is removed by a later one: only what Kiri noted
+  as its own (in `~/.kiri/debug-made`), so what you make from its toolbox
+  stays yours.
+
+  `--toolbox REF` uses another image with `/bin/sh` (and `sleep`, for a pod; a
+  cluster pulls it itself), with no `pkg` unless it has one; `in-target` there
+  leaves the program the session's rights. A running container
+  that shares the host's or another container's PID namespace (and a pod with
+  `hostPID` or `shareProcessNamespace`) is refused. Kiri's own failures exit
+  with 125, otherwise the shell's or the command's code is returned
 - **Linux machines**: `kiri machine create dev --distro ubuntu` and
   `kiri machine shell dev` — your user, sudo, and `/Users` at the same path;
   with `--image`, an image user that already has your uid and a home of its
