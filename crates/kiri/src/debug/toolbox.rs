@@ -28,7 +28,8 @@ const UNREADY: &str = include_str!("mise-unready.awk");
 /// the folder it is run from, which in a session is the target's.
 const ENVIRONMENT: &[&str] = &[
     // The volume's tools last: one never takes the place of the toolbox's own.
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/kiri-tools/bin",
+    // After them, `pkg`'s stubs for the packages of Alpine's it keeps.
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/kiri-tools/bin:/kiri-tools/kept",
     "MISE_DATA_DIR=/kiri-tools/mise",
     "MISE_CACHE_DIR=/kiri-tools/cache",
     "MISE_STATE_DIR=/kiri-tools/mise-state",
@@ -41,6 +42,16 @@ const ENVIRONMENT: &[&str] = &[
     "MISE_YES=1",
     "MISE_HIDE_UPDATE_WARNING=1",
 ];
+/// `sh -l`, and tmux's panes, run /etc/profile, which sets PATH anew: the
+/// volume's two folders go back at its end, for root.
+const PROFILE: &str = r#"for _kiri_d in /kiri-tools/bin /kiri-tools/kept; do
+  case ":$PATH:" in
+    *":$_kiri_d:"*) ;;
+    *) [ ! -w /kiri-tools ] || [ ! -d "$_kiri_d" ] || PATH=$PATH:$_kiri_d ;;
+  esac
+done
+unset _kiri_d
+"#;
 /// Run in the base with the packages as its arguments. The indexes are fetched
 /// once and not kept, but for which package has which command: `pkg` offers
 /// from that with no network.
@@ -49,6 +60,8 @@ apk update && apk upgrade && apk add "$@" &&
 for index in /var/cache/apk/APKINDEX.*.tar.gz; do tar -xzOf "$index" APKINDEX || exit; done |
 awk -F: '$1=="P"{p=$2} $1=="p"{n=split(substr($0,3),a," "); for(i=1;i<=n;i++) if (a[i] ~ /^cmd:/) {c=substr(a[i],5); sub(/[<>=~].*/,"",c); print c, p}}' |
 sort -u >/etc/kiri/commands || exit
+# What the toolbox has: a package kept in a session takes only the rest.
+apk info >/etc/kiri/packages || exit
 [ "$(wc -l </etc/kiri/commands)" -ge 5000 ] || { echo "kiri: Alpine's index gave no table of commands" >&2; exit 1; }
 rm -rf /var/cache/apk/* &&
 # In the image, for a pod's user that may not make it.
@@ -70,7 +83,7 @@ zsh -dfc 'autoload -Uz compinit && compinit -d /etc/kiri/zsh/zcompdump && zcompi
 
 /// The Alpine release and what is made of it: a change to either is a new tag.
 fn tag() -> String {
-    let recipe = Sha256::digest([BUILD, SHELL, DEBUG_PACKAGES, PKG, MISE_CONFIG, ZSHRC, UNREADY, &ENVIRONMENT.join("\n")].join("\n"));
+    let recipe = Sha256::digest([BUILD, SHELL, DEBUG_PACKAGES, PKG, MISE_CONFIG, ZSHRC, UNREADY, PROFILE, &ENVIRONMENT.join("\n")].join("\n"));
     let recipe: String = recipe.iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{DEBUG_ALPINE}-{recipe}")
 }
@@ -153,6 +166,7 @@ pub(super) fn ensure(anew: bool) -> io::Result<String> {
         ("etc/kiri/mise-unready.awk", 0o644, Some(UNREADY.as_bytes())),
         ("etc/kiri/zsh/", 0o755, None),
         ("etc/kiri/zsh/.zshrc", 0o644, Some(ZSHRC.as_bytes())),
+        ("etc/profile.d/kiri.sh", 0o644, Some(PROFILE.as_bytes())),
     ];
     put(builder.id(), archive(&files)?)?;
     if !run_shown(builder.id())? {
@@ -294,7 +308,11 @@ mod tests {
         let dir = super::super::tests::scripts_folder();
         let at = dir.display().to_string();
         stub(&dir, "apk", "exit 0");
-        let build = BUILD.replace("/var/cache/apk", &format!("{at}/cache")).replace("/etc/kiri/commands", &format!("{at}/commands")).replace(" /target", &format!(" {at}/target"));
+        let build = BUILD
+            .replace("/var/cache/apk", &format!("{at}/cache"))
+            .replace("/etc/kiri/commands", &format!("{at}/commands"))
+            .replace("/etc/kiri/packages", &format!("{at}/packages"))
+            .replace(" /target", &format!(" {at}/target"));
         let index = |packages: u32| {
             let body: String = (0..packages).map(|n| format!("P:pkg{n}\np:so:x=1 cmd:tool{n}=1.0-r0\n\n")).collect();
             std::fs::create_dir_all(dir.join("cache")).unwrap();
@@ -443,6 +461,404 @@ case $3 in ripgrep | bottom | yq) echo "aqua:x/$3" ;; python | node | ruby | jav
         let intel = "intel mise has intel for darwin, linux/amd64 only\n";
         let armed = "armed mise's armed is built for glibc\n";
         assert_eq!(listed("arm64"), (0, format!("{dynamic}{intel}{source}{lately}{armed}")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `pkg` with an `apk` of the test's: the volume is `tools`, and what is the
+    /// session's own (`sys`, `ours`, `installed`) `fresh` empties.
+    #[cfg(target_os = "linux")]
+    struct Kept(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Kept {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = super::super::tests::scripts_folder();
+            let at = dir.display().to_string();
+            // Packages have `AT/files/NAME`'s programs, those `AT/links/NAME`
+            // names that a trigger makes, and need `AT/deps/NAME`.
+            // `AT/fail-no-network` and `AT/fail-update-cache` make an add fail,
+            // `AT/slow` wait, and so does a cached file that says `bad`.
+            stub(
+                &dir,
+                "apk",
+                &r#"at=@
+case $1 in
+  info)
+    case $2 in
+      -e) grep -qx "$3" $at/installed ;;
+      --no-network)
+        shift 3
+        for p; do
+          echo "$p-1 contains:"
+          sed 's|^|usr/bin/|' $at/files/$p 2>/dev/null
+          for f in $(cat $at/links/$p 2>/dev/null); do echo "${at#/}/lib-$f"; done
+        done ;;
+      *) : >$at/waited ;;
+    esac ;;
+  list) shift 2; for p; do ! grep -qx "$p" $at/installed || echo "$p-$(cat $at/version)-r0 x86_64"; done ;;
+  query) for p in $(cat $at/deps/$6) $6; do echo "Name: $p"; echo; done ;;
+  del) for p; do :; done; echo "del $p $(cat $at/apkconf 2>/dev/null)" >>$at/log; sed -i "/^$p\$/d" $at/installed ;;
+  add)
+    mode=${2#--} cache=$4
+    for p; do :; done
+    echo "add $mode $p $(cat $at/apkconf 2>/dev/null)" >>$at/log
+    [ ! -e $at/fail-$mode ] || { echo "ERROR: $p: masked in: --$mode"; exit 1; }
+    [ ! -e $at/slow ] || sleep 2
+    for d in $(cat $at/deps/$p) $p; do
+      ! grep -qx "$d" $at/installed || continue
+      file=$cache/$d-$(cat $at/version)-r0.abc.apk
+      if [ -e "$file" ]; then
+        [ "$(cat $file)" != bad ] || { echo "ERROR: $d: file format is invalid"; exit 1; }
+      else
+        [ $mode = update-cache ] || { echo "ERROR: $d: not in the cache"; exit 1; }
+        : >"$file"
+      fi
+      echo "$d" >>$at/installed
+    done
+    for q in $(cat $at/deps/$p) $p; do
+      for f in $(cat $at/files/$q 2>/dev/null); do printf '#!/bin/sh\necho "%s $*"; cat\n' $f >$at/sys/$f; chmod 755 $at/sys/$f; done
+      for f in $(cat $at/links/$q 2>/dev/null); do printf '#!/bin/sh\necho "%s $*"; cat\n' $f >$at/lib-$f; chmod 755 $at/lib-$f; ln -sf $at/lib-$f $at/sys/$f; done
+    done ;;
+esac"#
+                    .replace('@', &at),
+            );
+            stub(&dir, "mountpoint", &format!("[ ! -e {at}/no-volume ]"));
+            stub(&dir, "getent", &format!("[ ! -e {at}/offline ]"));
+            stub(&dir, "mise", "exit 1");
+            let packages =
+                [("neovim", "nvim", "", "libluv shared"), ("postgresql18-client", "psql", "pg_dump", "libpq shared musl"), ("findutils", "find xargs", "", ""), ("tcpdump", "tcpdump", "", ""), ("openssh", "e2e-ssh", "", ""), ("mosh", "mosh", "", "openssh")];
+            for (name, programs, links, deps) in packages {
+                for (folder, content) in [("files", programs), ("links", links), ("deps", deps)] {
+                    std::fs::create_dir_all(dir.join(folder)).unwrap();
+                    std::fs::write(dir.join(folder).join(name), content.replace(' ', "\n") + "\n").unwrap();
+                }
+            }
+            std::fs::write(dir.join("base"), "musl\ntcpdump\n").unwrap();
+            std::fs::write(dir.join("own"), "find\nxargs\n").unwrap();
+            std::fs::write(dir.join("commands"), "").unwrap();
+            std::fs::write(dir.join("version"), "1.0").unwrap();
+            std::fs::create_dir(dir.join("tools")).unwrap();
+            let mut pkg = PKG.to_owned();
+            for (name, value) in [
+                ("tools=/kiri-tools", "tools=@/tools"),
+                ("table=/etc/kiri/commands", "table=@/commands"),
+                ("ours=/var/lib/kiri-pkg", "ours=@/ours"),
+                ("base=/etc/kiri/packages", "base=@/base"),
+                ("own=/etc/kiri/zsh/own", "own=@/own"),
+                ("apkconf=/etc/apk/config", "apkconf=@/apkconf"),
+                ("pkg=/usr/local/bin/pkg", "pkg=@/pkg"),
+            ] {
+                assert!(pkg.contains(&format!("\n{name}\n")), "{name}");
+                pkg = pkg.replacen(&format!("\n{name}\n"), &format!("\n{}\n", value.replace('@', &at)), 1);
+            }
+            let bindirs = "bindirs='/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin'";
+            assert!(pkg.contains(bindirs));
+            std::fs::write(dir.join("pkg"), pkg.replace(bindirs, &format!("bindirs={at}/sys"))).unwrap();
+            std::fs::set_permissions(dir.join("pkg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let kept = Self(dir);
+            kept.fresh();
+            kept
+        }
+
+        fn fresh(&self) {
+            for folder in ["sys", "ours"] {
+                let _ = std::fs::remove_dir_all(self.0.join(folder));
+            }
+            std::fs::create_dir(self.0.join("sys")).unwrap();
+            for file in ["installed", "log", "apkconf"] {
+                let _ = std::fs::remove_file(self.0.join(file));
+            }
+            std::fs::write(self.0.join("installed"), "").unwrap();
+        }
+
+        /// What a session runs: programs of the system's first, then stubs.
+        fn run(&self, script: &str) -> (i32, String) {
+            let at = self.0.display();
+            bash(&self.0, &format!("PATH={at}:{at}/sys:$PATH:{at}/tools/kept\n{script}"), &[])
+        }
+
+        fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.0.join(file)).unwrap_or_default()
+        }
+
+        /// The names in the volume's `folder`, sorted.
+        fn names(&self, folder: &str) -> String {
+            let mut names: Vec<String> = std::fs::read_dir(self.0.join("tools").join(folder)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names.join(" ")
+        }
+
+        fn flag(&self, name: &str, on: bool) {
+            if on {
+                std::fs::write(self.0.join(name), "").unwrap();
+            } else {
+                std::fs::remove_file(self.0.join(name)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_later_session_brings_a_kept_package_back_when_it_is_run() {
+        let kept = Kept::new();
+        let (code, out) = kept.run("pkg install nvim psql");
+        assert!(code == 0 && out.contains("neovim-1.0-r0 installed from Alpine's packages, kept for later sessions"), "{out}");
+        assert_eq!(kept.read("tools/state/nvim"), "apk neovim 1.0-r0\nnvim\nneeds libluv shared neovim\n");
+        assert_eq!(kept.read("tools/state/psql"), "apk postgresql18-client 1.0-r0\npg_dump\npsql\nneeds libpq shared postgresql18-client\n");
+        assert_eq!(kept.names("kept"), "nvim pg_dump psql");
+
+        // From the cache: arguments, input, status and output are the program's.
+        kept.fresh();
+        let (code, out) = kept.run("echo typed | pg_dump -a 'b c' 2>/dev/null");
+        assert_eq!((code, out.as_str()), (0, "pg_dump -a b c\ntyped\n"));
+        assert_eq!(kept.read("log"), "add no-network postgresql18-client no-network\n");
+        // Nor does apk look for a network to say what the package has.
+        assert!(!kept.0.join("waited").exists());
+        assert!(!kept.0.join("apkconf").exists());
+        // Once back it is the system's: nothing more is added.
+        assert_eq!(kept.run("psql </dev/null").1, "psql \n");
+        assert_eq!(kept.read("log").lines().count(), 1);
+
+        // What the cache can't give is fetched; the older copy goes.
+        kept.fresh();
+        kept.flag("fail-no-network", true);
+        std::fs::write(kept.0.join("version"), "2.0").unwrap();
+        let (code, out) = kept.run("nvim </dev/null");
+        assert_eq!((code, out.as_str()), (0, "nvim \n"));
+        assert_eq!(kept.read("log"), "add no-network neovim no-network\ndel neovim no-network\nadd update-cache neovim \n");
+        assert!(kept.read("tools/state/nvim").starts_with("apk neovim 2.0-r0\n"));
+        let cache = kept.names("apk");
+        assert!(cache.contains("neovim-2.0-r0.abc.apk") && !cache.contains("neovim-1.0") && cache.contains("libpq-1.0"), "{cache}");
+
+        // Neither: 127, the record stays, apk's world is as it was.
+        kept.fresh();
+        kept.flag("fail-update-cache", true);
+        kept.flag("offline", true);
+        let (code, out) = kept.run("nvim");
+        assert!(code == 127 && out.contains("nvim is kept, but its files are missing or too old, and this target has no network") && out.contains("kiri debug --tools nvim "), "{out}");
+        // With no name server, the network is not even tried.
+        assert_eq!(kept.read("log"), "add no-network neovim no-network\ndel neovim no-network\n");
+        assert!(kept.read("installed").is_empty() && !kept.0.join("apkconf").exists());
+        assert!(kept.0.join("tools/kept/nvim").exists() && kept.0.join("tools/state/nvim").exists());
+        kept.flag("offline", false);
+        let (code, out) = kept.run("nvim");
+        assert!(code == 127 && out.contains("ERROR: neovim") && out.contains("Alpine's neovim could not be installed") && out.contains("pkg remove nvim"), "{out}");
+        // One a killed pkg left in apk's configuration goes with the next.
+        std::fs::write(kept.0.join("apkconf"), "no-network\n").unwrap();
+        kept.run("pkg list; pkg install nosuch");
+        assert!(!kept.0.join("apkconf").exists());
+
+        // Removed by another session while its stub was about to run.
+        std::fs::rename(kept.0.join("tools/state/nvim"), kept.0.join("aside")).unwrap();
+        let (code, out) = kept.run("nvim");
+        assert!(code == 127 && out.contains("nvim was removed"), "{out}");
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removed_package_leaves_no_stub_and_only_downloads_another_needs() {
+        for restored in [false, true] {
+            let kept = Kept::new();
+            kept.run("pkg install nvim psql");
+            kept.fresh();
+            if restored {
+                assert_eq!(kept.run("pkg restore nvim; nvim </dev/null"), (0, "nvim \n".to_owned()));
+            }
+            let (code, out) = kept.run("pkg remove nvim");
+            assert!(code == 0 && out.contains("removed nvim"), "{out}");
+            // With no network, and what apk runs of its own told so.
+            assert_eq!(kept.read("log").contains("del neovim no-network\n"), restored);
+            assert_eq!((kept.names("kept"), kept.names("state")), ("pg_dump psql".to_owned(), "psql".to_owned()));
+            // (What the toolbox has, musl here, is in no record to say who needs it.)
+            assert_eq!(kept.names("apk"), "libpq-1.0-r0.abc.apk musl-1.0-r0.abc.apk postgresql18-client-1.0-r0.abc.apk shared-1.0-r0.abc.apk");
+            assert_eq!(kept.run("pkg remove psql").0, 0);
+            assert_eq!((kept.names("kept"), kept.names("state"), kept.names("apk")), Default::default());
+            std::fs::remove_dir_all(&kept.0).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_kept_is_listed_and_never_over_mises() {
+        let kept = Kept::new();
+        // Without a volume: this session's only, and no stub.
+        kept.flag("no-volume", true);
+        let (_, out) = kept.run("pkg install nvim");
+        assert!(out.contains("for this session only"), "{out}");
+        assert!(!kept.0.join("tools/kept").exists() && !kept.0.join("tools/state/nvim").exists());
+        assert!(kept.run("pkg list").1.ends_with("neovim 1.0-r0  this session only\n"));
+        kept.flag("no-volume", false);
+        kept.fresh();
+        // mise's record of the name, and its program, stay what they are.
+        std::fs::write(kept.0.join("tools/state/nvim"), "mise neovim 9\nnvim\n").unwrap();
+        let (_, out) = kept.run("pkg install nvim");
+        assert!(out.contains("for this session only"), "{out}");
+        assert_eq!(kept.read("tools/state/nvim"), "mise neovim 9\nnvim\n");
+        let list = kept.run("pkg list").1;
+        assert!(list.contains("mise  neovim 9\n") && list.contains("neovim 1.0-r0  this session only\n"), "{list}");
+        std::fs::write(kept.0.join("tools/bin/psql"), "").unwrap();
+        kept.run("pkg install psql");
+        assert_eq!(kept.names("kept"), "pg_dump");
+
+        // A record an older pkg wrote gets its stub, and is complete once run.
+        kept.fresh();
+        std::fs::remove_dir_all(kept.0.join("tools/kept")).unwrap();
+        std::fs::remove_file(kept.0.join("tools/bin/psql")).unwrap();
+        std::fs::remove_file(kept.0.join("tools/state/psql")).unwrap();
+        std::fs::write(kept.0.join("tools/state/nvim"), "apk neovim 0.9-r0\n").unwrap();
+        std::fs::write(kept.0.join("tools/state/rg"), "mise ripgrep 1\n").unwrap();
+        assert_eq!(kept.run("pkg stubs"), (0, String::new()));
+        assert_eq!(kept.names("kept"), "nvim");
+        assert!(kept.run("pkg list").1.contains("neovim 0.9-r0\n"));
+        assert_eq!(kept.run("nvim </dev/null 2>/dev/null"), (0, "nvim \n".to_owned()));
+        assert_eq!(kept.read("tools/state/nvim"), "apk neovim 1.0-r0\nnvim\nneeds libluv shared neovim\n");
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_package_has_one_record_whatever_name_installed_it() {
+        let kept = Kept::new();
+        kept.run("pkg install psql");
+        kept.run("pkg install postgresql18-client");
+        assert_eq!((kept.names("state"), kept.names("kept")), ("psql".to_owned(), "pg_dump psql".to_owned()));
+        // The package's name, as `list` shows it, removes it.
+        assert_eq!(kept.run("pkg remove postgresql18-client").0, 0);
+        assert_eq!((kept.names("state"), kept.names("kept")), Default::default());
+
+        // Two records of one, as a volume may have: the other stays whole.
+        kept.fresh();
+        kept.run("pkg install psql");
+        std::fs::copy(kept.0.join("tools/state/psql"), kept.0.join("tools/state/postgresql18-client")).unwrap();
+        for program in ["psql", "pg_dump"] {
+            let stub = kept.0.join("tools/kept").join(program);
+            std::fs::write(&stub, std::fs::read_to_string(&stub).unwrap().replace("kept psql\n", "kept postgresql18-client\n")).unwrap();
+        }
+        assert_eq!(kept.run("pkg remove postgresql18-client").0, 0);
+        assert_eq!((kept.names("state"), kept.names("kept")), ("psql".to_owned(), "pg_dump psql".to_owned()));
+        assert!(kept.read("tools/kept/pg_dump").contains("\n# kept psql\n"));
+        assert_eq!(kept.run("pg_dump </dev/null 2>/dev/null"), (0, "pg_dump \n".to_owned()));
+        kept.run("pkg remove psql");
+
+        // Nor does a package take another's programs along, which it needed too.
+        kept.run("pkg install openssh; pkg install mosh");
+        assert_eq!(kept.names("kept"), "e2e-ssh mosh");
+        assert_eq!(kept.run("pkg remove mosh").0, 0);
+        assert_eq!((kept.names("state"), kept.names("kept")), ("openssh".to_owned(), "e2e-ssh".to_owned()));
+        kept.fresh();
+        assert_eq!(kept.run("e2e-ssh </dev/null 2>/dev/null"), (0, "e2e-ssh \n".to_owned()));
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installing_or_bringing_again_loses_no_program() {
+        let kept = Kept::new();
+        let whole = |kept: &Kept, when: &str| assert_eq!(kept.names("kept"), "pg_dump psql", "{when}");
+        kept.run("pkg install psql; pkg install psql");
+        whole(&kept, "installed twice");
+        kept.fresh();
+        kept.run("psql </dev/null; pkg install psql");
+        whole(&kept, "brought back, then installed");
+        // A first install cut short: its links are there, and no record.
+        kept.run("pkg remove psql");
+        kept.fresh();
+        std::fs::create_dir(kept.0.join("tools/new")).unwrap();
+        std::os::unix::fs::symlink(kept.0.join("lib-pg_dump"), kept.0.join("sys/pg_dump")).unwrap();
+        kept.run("pkg install psql");
+        whole(&kept, "interrupted, then installed");
+        assert!(!kept.0.join("tools/new").exists());
+        // A bring cut short: the files are there, apk's record of it is not.
+        kept.fresh();
+        kept.run("psql </dev/null");
+        std::fs::remove_file(kept.0.join("ours/psql")).unwrap();
+        kept.run("pkg bring psql");
+        whole(&kept, "brought again");
+        assert_eq!(kept.read("tools/state/psql"), "apk postgresql18-client 1.0-r0\npg_dump\npsql\nneeds libpq shared postgresql18-client\n");
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_the_toolbox_has_is_neither_kept_nor_removed() {
+        let kept = Kept::new();
+        // Its programs come first on PATH: a stub would never run.
+        let (code, out) = kept.run("pkg install findutils");
+        assert!(code == 0 && out.contains("for this session only"), "{out}");
+        assert!(kept.names("state").is_empty() && !kept.0.join("tools/kept").exists());
+        assert!(kept.run("pkg list").1.ends_with("findutils 1.0-r0  this session only\n"));
+        // (`--tools` still brings it: the download is all there is of it.)
+        kept.fresh();
+        assert_eq!(kept.run("pkg restore findutils; find x </dev/null"), (0, "find x\n".to_owned()));
+
+        kept.fresh();
+        assert_eq!(kept.run("pkg install tcpdump"), (0, "pkg: tcpdump is in the toolbox already\n".to_owned()));
+        assert_eq!(kept.read("log"), "");
+        // Recorded by an older pkg: the record goes, the package stays.
+        std::fs::write(kept.0.join("tools/state/tcpdump"), "apk tcpdump 1.0-r0\nneeds \n").unwrap();
+        std::fs::create_dir_all(kept.0.join("ours")).unwrap();
+        std::fs::write(kept.0.join("ours/tcpdump"), "apk tcpdump 1.0-r0\n").unwrap();
+        std::fs::write(kept.0.join("installed"), "tcpdump\n").unwrap();
+        assert_eq!(kept.run("pkg remove tcpdump").0, 0);
+        assert_eq!((kept.read("log"), kept.read("installed")), (String::new(), "tcpdump\n".to_owned()));
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_damaged_download_is_fetched_again_into_a_folder_of_its_own() {
+        let kept = Kept::new();
+        kept.run("pkg install nvim");
+        let cached = kept.0.join("tools/apk/neovim-1.0-r0.abc.apk");
+        let damage = || std::fs::write(&cached, "bad\n").unwrap();
+        for again in ["nvim", "pkg install nvim"] {
+            kept.fresh();
+            damage();
+            let (code, out) = kept.run(&format!("{again} </dev/null"));
+            assert_eq!((code, std::fs::read_to_string(&cached).unwrap().as_str()), (0, ""), "{again}: {out}");
+        }
+        // A download that fails loses nothing of what was there.
+        kept.fresh();
+        damage();
+        kept.flag("fail-update-cache", true);
+        assert_eq!(kept.run("nvim </dev/null").0, 127);
+        assert!(std::fs::read_to_string(&cached).unwrap() == "bad\n" && !kept.0.join("tools/new").exists());
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_kept_lists_without_root_and_an_interrupt_writes_no_escape() {
+        use std::os::unix::fs::PermissionsExt;
+        let kept = Kept::new();
+        kept.run("pkg install nvim");
+        kept.fresh();
+        let mode = |mode| std::fs::set_permissions(kept.0.join("tools"), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let (code, out) = kept.run("pkg list");
+        mode(0o755);
+        assert_eq!((code, out.split_whitespace().collect::<Vec<_>>().join(" ").as_str()), (0, "nvim apk neovim 1.0-r0"));
+
+        kept.flag("slow", true);
+        let (code, out) = kept.run("pkg bring nvim & sleep 0.5; kill -TERM $!; wait $!");
+        assert!(code == 130 && !out.contains('\x1b') && !out.contains('\r'), "{code} {out:?}");
+        assert!(!kept.0.join("apkconf").exists());
+        std::fs::remove_dir_all(&kept.0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_login_shell_gets_the_volumes_folders_back_once() {
+        let dir = super::super::tests::scripts_folder();
+        let at = dir.display().to_string();
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        let profile = PROFILE.replace("/kiri-tools", &at);
+        let twice = format!("PATH=/usr/bin:/bin\n{profile}{profile}echo \"$PATH\"");
+        assert_eq!(bash(&dir, &twice, &[]).1, format!("/usr/bin:/bin:{at}/bin\n"));
+        std::fs::create_dir(dir.join("kept")).unwrap();
+        assert_eq!(bash(&dir, &twice, &[]).1, format!("/usr/bin:/bin:{at}/bin:{at}/kept\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -4,6 +4,8 @@
 # no git or direnv in the prompt, completions fixed when the toolbox was made,
 # and what the target names (folders, programs) is shown, never run or expanded.
 export LANG=${LANG:-C.UTF-8} LESSHISTFILE=- PAGER=less
+# What `pkg` kept of Alpine's takes root to bring back.
+(( ! EUID )) || path=(${path:#/kiri-tools/kept})
 setopt auto_cd auto_pushd pushd_ignore_dups pushd_silent interactive_comments no_nomatch no_beep no_flow_control
 setopt hist_ignore_dups hist_ignore_space hist_reduce_blanks inc_append_history hist_fcntl_lock
 # Written in place: sessions that trim it at once can't rename over each other.
@@ -346,13 +348,15 @@ zmodload zsh/datetime
 _kiri_editors() {
   local name
   for name in vim nvim; do
-    if (( $+commands[$name] )); then functions[$name]="command $name --cmd 'set nomodeline noexrc' \"\$@\""
+    # (One kept and not back yet leaves the name to the target's own.)
+    if (( $+commands[$name] )) && ! [[ $commands[$name] == /kiri-tools/kept/* && -n ${_kiri_theirs[(r)$name]} ]]; then
+      functions[$name]="command $name --cmd 'set nomodeline noexrc' \"\$@\""
     else unfunction $name 2>/dev/null; fi
   done
   [[ $EDITOR == (nano|vim|nvim) ]] || return 0
   EDITOR=nano
-  (( ! $+functions[vim] )) || EDITOR=vim
-  (( ! $+functions[nvim] )) || EDITOR=nvim
+  (( ! $+commands[vim] )) || EDITOR=vim
+  (( ! $+commands[nvim] )) || EDITOR=nvim
   export EDITOR VISUAL=$EDITOR
   # The shell's own change, not the person's: no program of the target's gets it.
   [[ -z ${KIRI_DEBUG_BASE-} ]] || print -rN -- EDITOR=$EDITOR VISUAL=$EDITOR >>$KIRI_DEBUG_BASE
@@ -378,7 +382,9 @@ _kiri_precmd() {
   _kiri_ran=0
   # What was installed or removed since is on PATH, and no longer the target's.
   local -a bins
-  zstat -A bins +mtime /usr/local/bin /usr/bin /bin /usr/sbin /sbin /kiri-tools/bin(N) 2>/dev/null
+  zstat -A bins +mtime /usr/local/bin /usr/bin /bin /usr/sbin /sbin /kiri-tools/bin(N) /kiri-tools/kept(N) 2>/dev/null
+  # (Times are to the second: the names in kiri's two tell of one within it.)
+  bins+=(/kiri-tools/bin/*(N:t) /kiri-tools/kept/*(N:t))
   if [[ "$bins" != "${_kiri_bins-}" ]]; then
     typeset -g _kiri_bins="$bins"
     rehash
@@ -452,14 +458,16 @@ add-zsh-hook chpwd _kiri_chpwd
 typeset -ga _kiri_theirs _kiri_dirs
 # The toolbox's own wins, also one installed since this line was read.
 theirs() {
-  if whence -p -- $1 >/dev/null; then command "$@"; else in-target "$@"; fi
+  # (A program `pkg` keeps and hasn't brought back is not the toolbox's yet.)
+  local -a found=(${^path:#/kiri-tools/kept}/$1(N-*))
+  if (( $#found )); then command "$@"; else in-target "$@"; fi
 }
 # Aliases for the names nothing else has, made and dropped all at once: there can
 # be thousands.
 _kiri_aliases() {
   setopt local_options extended_glob
   local -a taken ours off want
-  taken=(${(k)commands} ${(k)functions} ${(k)builtins})
+  taken=(${(k)commands[(R)^/kiri-tools/kept/*]} ${(k)functions} ${(k)builtins})
   ours=(${(k)aliases[(R)theirs *]})
   off=(${ours:*taken})
   (( ! $#off )) || unalias -- $off
@@ -479,7 +487,7 @@ _kiri_aliases() {
     [[ -z $list && -r $file ]] || continue
     for entry in ${(0)"$(<$file)"}; do [[ $entry != PATH=* ]] || { list=${entry#PATH=}; break }; done
   done 2>/dev/null
-  taken=(${(k)commands} ${(k)builtins} ${(k)functions} ${(k)aliases} $reswords)
+  taken=(${(k)commands[(R)^/kiri-tools/kept/*]} ${(k)builtins} ${(k)functions} ${(k)aliases} $reswords)
   for dir in ${(s.:.)${list:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}; do
     [[ $dir == /[A-Za-z0-9._/+-]# ]] && _kiri_inside $dir || continue
     dir=$REPLY
@@ -563,6 +571,13 @@ if [[ -n ${KIRI_DEBUG_GREET-} ]]; then
       local more=$(( ${#_kiri_theirs} - ${#show} ))
       (( ! ${#show} )) || row "  ${D}programs$O " "$_k[theirs]$show$O $D${${more:#0}:+and $more more }of its own, just type the name$O"
       tools+=", and $_k[path]pkg install NAME$O for more"
+      # The names `pkg` keeps Alpine's packages under.
+      local -a kept
+      local record
+      for record in /kiri-tools/state/*(N.); do [[ "$(<$record)" != apk\ * ]] || kept+=(${record:t}); done
+      more=$(( $#kept - 4 ))
+      (( more > 0 )) || more=0
+      (( ! $#kept )) || row "  ${D}kept$O     " "${kept[1,4]} $D${${more:#0}:+and $more more }from earlier sessions$O"
     fi
     row "  ${D}tools$O    " "$tools"
     unfunction row

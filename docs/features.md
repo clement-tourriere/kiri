@@ -280,11 +280,18 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
     is not offered again by that mise; `pkg install NAME` typed by hand tries
     once more. `unfunction command_not_found_handler` turns the offer off for
     the session, `touch /kiri-tools/no-offer` for good.
-  - What mise installs is kept for later sessions, in the volume
-    `kiri-debug-tools`; Alpine's packages last one session.
-    `kiri volume rm kiri-debug-tools` resets it. `pkg list` and `remove` know
-    this session's packages of Alpine's and what mise keeps. Its `bin` comes last in
-    `PATH`, so a tool there never replaces one of the toolbox's own.
+  - What `pkg` installs is kept for later sessions, in the volume
+    `kiri-debug-tools`, until `pkg remove`: mise's tools as they are, Alpine's
+    packages as a stub per program. A later session asks nothing and does
+    nothing at its start: the first time one of those programs runs, its
+    package is brought back from the volume's cache (about a second for nvim),
+    with no network, else from Alpine's. Until then the target's own program
+    of that name wins at the prompt. Alpine's take root; a privileged target
+    and a pod have no volume, so theirs last the session. `pkg list` shows what
+    is kept, and `kiri volume rm kiri-debug-tools` resets it all. The volume's
+    folders come last in `PATH`, so nothing there replaces one of the toolbox's
+    own: a package the toolbox has is left as it is, and one whose commands are
+    all the toolbox's (`findutils`) lasts the session.
   - `--tools NAME[@VERSION]` (once per tool) installs before the session, on
     the default network, so it also serves a target with none.
   - mise never reads the target's `mise.toml`, `.tool-versions` or the like.

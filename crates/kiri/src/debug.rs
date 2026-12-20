@@ -39,7 +39,7 @@ use crate::client;
 pub(crate) const USAGE: &str = "usage: kiri debug [--tools NAME[@VERSION]]... [--rebuild] CONTAINER|IMAGE [-- CMD...]
        kiri debug [--rebuild] k8s://POD | k8s://NAMESPACE/POD[/CONTAINER] [-- CMD...]
 A name is a container's, else an image's; container://NAME and image://REF say which.
-Kiri's toolbox has `pkg` to install more; --toolbox REF debugs with another image instead.";
+Kiri's toolbox has `pkg` to install more, kept for later sessions; --toolbox REF debugs with another image instead.";
 
 /// On an image a session makes: the lock it holds while it needs it.
 const LOCKED: &str = "dev.kiri.debug.lock";
@@ -269,6 +269,13 @@ fi
 [ "${TERM-}" != xterm ] || export TERM=xterm-256color
 export PS1="[kiri debug $KIRI_DEBUG_TARGET] \w \\\$ "
 export PROMPT_COMMAND="PS1='$PS1'"
+# With the volume: a package of Alpine's an older pkg recorded there has no
+# stub for its program yet. (Nothing is forked where none lacks one.)
+if [ -n "${KIRI_DEBUG_KEEP-}" ] && [ -w /kiri-tools/state ]; then
+  for _kiri_r in /kiri-tools/state/*; do
+    [ ! -e "/kiri-tools/kept/${_kiri_r##*/}" ] && [ -f "$_kiri_r" ] && { read -r _kiri_v _ && ! read -r _; } <"$_kiri_r" && [ "$_kiri_v" = apk ] && { pkg stubs >&2; break; }
+  done
+fi
 # What --tools installed from Alpine's packages, which the volume has cached.
 [ -z "${KIRI_DEBUG_TOOLS-}" ] || pkg restore $KIRI_DEBUG_TOOLS >&2
 [ "$#" -gt 0 ] && exec "$@"
@@ -644,7 +651,7 @@ fn create_args(plan: &Plan, subject: &str, network: Option<&str>, helper: &str, 
         args.extend(shell_env(kind, &plan.image, tty, !cmd.is_empty()).into_iter().flat_map(|env| ["-e".to_owned(), env]));
     }
     if let Some(tools) = &toolbox.tools {
-        args.extend(words(["-v", toolbox::TOOLS_MOUNT]));
+        args.extend(words(["-v", toolbox::TOOLS_MOUNT, "-e", "KIRI_DEBUG_KEEP=1"]));
         if !tools.is_empty() {
             args.extend(words(["-e", &format!("KIRI_DEBUG_TOOLS={}", tools.join(" "))]));
         }
@@ -2149,6 +2156,22 @@ mod tests {
         stub_program(&dir.join("bin/pkg"), "#!/bin/sh\necho \"pkg $*\"\n");
         let (out, err) = sh(&dir, PRELUDE, &["echo", "on"], &[("KIRI_DEBUG_TOOLS", "rg node@22")], "");
         assert_eq!((out.as_str(), err.as_str()), ("on\n", "pkg restore rg node@22\n"));
+        // With the volume, a record of Alpine's with no stub gets one first, and
+        // nothing runs where none lacks it.
+        for folder in ["state", "kept"] {
+            std::fs::create_dir(dir.join(folder)).unwrap();
+        }
+        let kept = PRELUDE.replace("/kiri-tools/", &format!("{}/", dir.display()));
+        let records = [("rg", "mise ripgrep 1\n"), ("psql", "apk postgresql18-client 1\npsql\nneeds libpq\n")];
+        for (name, record) in records {
+            std::fs::write(dir.join("state").join(name), record).unwrap();
+        }
+        assert_eq!(sh(&dir, &kept, &["true"], &[("KIRI_DEBUG_KEEP", "1")], "").1, "");
+        std::fs::write(dir.join("state/nvim"), "apk neovim 1\n").unwrap();
+        assert_eq!(sh(&dir, &kept, &["true"], &[], "").1, "");
+        assert_eq!(sh(&dir, &kept, &["true"], &[("KIRI_DEBUG_KEEP", "1")], "").1, "pkg stubs\n");
+        std::fs::write(dir.join("kept/nvim"), "").unwrap();
+        assert_eq!(sh(&dir, &kept, &["true"], &[("KIRI_DEBUG_KEEP", "1")], "").1, "");
         // An empty /target of the toolbox's own gives way; a full one stays.
         std::fs::remove_file(dir.join("target")).unwrap();
         std::fs::create_dir(dir.join("target")).unwrap();

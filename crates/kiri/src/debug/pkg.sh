@@ -4,15 +4,26 @@
 # mise.toml, .tool-versions and the like) is settled by the image's environment
 # and /etc/kiri/mise.toml (toolbox.rs).
 tools=/kiri-tools
-# Alpine's packages last a session, and so does the record of them: here, in the
-# session's own container.
+# Alpine's packages are installed in the session's own container, and so is its
+# record of them. With a volume, `state` there keeps one of the package too, and
+# `kept`, last on PATH, a stub per program: a later session brings the package
+# back from the volume's cache the first time one is run.
 ours=/var/lib/kiri-pkg
 # "command package" lines from Alpine's index, made with the toolbox.
 table=/etc/kiri/commands
 usage='pkg install NAME[@VERSION]...   mise'\''s tools, else Alpine'\''s packages (psql, redis-cli, nvim...)
-pkg remove NAME...
+                                kept for later sessions
+pkg remove NAME...              and no longer kept
 pkg list
 pkg help'
+# Where a package puts its programs, and the toolbox's own programs and packages.
+bindirs='/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin'
+own=/etc/kiri/zsh/own
+base=/etc/kiri/packages
+apkconf=/etc/apk/config
+pkg=/usr/local/bin/pkg
+# No stub in what runs here, apk's triggers included: it would wait for the lock.
+PATH=${PATH//:$tools\/kept/}
 
 # mise's tools that have nothing to run on this machine, "TOOL why", made with
 # the toolbox.
@@ -30,22 +41,23 @@ fail() { echo "$bad $*" >&2; }
 
 # quiet WHAT CMD...: at a terminal a line says WHAT meanwhile, and what CMD
 # prints is kept for `shown`. A job of a script ignores Ctrl-C: it is ended here.
-log=
-trap '[ -z "$log" ] || rm -f "$log"' EXIT
+log='' hush='' offed='' new=''
+# (`hush`: said nowhere unless it fails, at a terminal or not.)
+trap '[ -z "$log" ] || rm -f "$log"; [ -z "$new" ] || rm -rf "$new"; [ -z "$offed" ] || online' EXIT
 quiet() {
   local what=$1 code i=0 marks='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
   shift
-  [ -n "$tty" ] && { [ -n "$log" ] || log=$(mktemp); } || { "$@" >&2; return; }
+  [ -n "$tty$hush" ] && { [ -n "$log" ] || log=$(mktemp); } || { "$@" >&2; return; }
   "$@" >"$log" 2>&1 &
-  trap 'kill $! 2>/dev/null; printf "\r\e[K" >&2; exit 130' INT TERM HUP
+  trap 'kill $! 2>/dev/null; [ -z "$tty" ] || printf "\r\e[K" >&2; exit 130' INT TERM HUP
   while kill -0 $! 2>/dev/null; do
-    printf '\r\e[K%s %s%s%s' "${marks:i++%10:1}" "$dim" "$what" "$off" >&2
+    [ -z "$tty" ] || printf '\r\e[K%s %s%s%s' "${marks:i++%10:1}" "$dim" "$what" "$off" >&2
     sleep 0.1
   done
   wait $!
   code=$?
   trap - INT TERM HUP
-  printf '\r\e[K' >&2
+  [ -z "$tty" ] || printf '\r\e[K' >&2
   return $code
 }
 # The end of what the last one said, after it failed.
@@ -66,7 +78,26 @@ esac
 locked() {
   exec 9>$tools/lock
   flock -n 9 || { say "waiting for another session's install"; flock 9; }
+  online
+  # A fetch that was killed.
+  rm -rf $tools/new
 }
+# apk with no network, and what it runs of its own told so too, in its
+# configuration: postgresql's trigger would wait 11 s for a name server. (A
+# `del` is given the cache too, for the indexes it would else warn of.)
+offline() {
+  local code
+  [ -e $apkconf ] || { offed=1; echo no-network >$apkconf; }
+  "$@" 9>&-
+  code=$?
+  online
+  return $code
+}
+# What a killed one left of apk's configuration.
+online() { [ "$(cat $apkconf 2>/dev/null)" != no-network ] || rm -f $apkconf; }
+
+# A name server answers for Alpine's mirror, or a proxy does the asking.
+resolves() { [ -n "${http_proxy-}${https_proxy-}" ] || timeout 5 getent hosts dl-cdn.alpinelinux.org >/dev/null 2>&1; }
 
 # A name as typed: what mise calls it (nothing: Alpine only), Alpine's package,
 # and the command that shows it runs.
@@ -89,6 +120,17 @@ names() {
   esac
   state=$tools/state/${cmd//\//_}
   mine=$ours/${cmd//\//_}
+}
+
+# One record a package: where this name has none, the one another name made.
+reuse() {
+  local record source package
+  [ ! -f "$state" ] && [ ! -f "$mine" ] || return 0
+  for record in $tools/state/* $ours/*; do
+    { read -r source package _ <"$record"; } 2>/dev/null && [ "$source" = apk ] && [ "$package" = "$apk" ] || continue
+    state=$tools/state/${record##*/} mine=$ours/${record##*/}
+    return 0
+  done
 }
 
 # Alpine's package for a command that nothing of mise's and no package is named
@@ -137,12 +179,138 @@ expose() {
   rm -f "$at" && printf '#!/bin/sh\nexec "%s" "$@"\n' "$1" >"$at" && chmod 755 "$at"
 }
 
-# The record of a name: "mise TOOL VERSION" or "apk PACKAGE VERSION", then the
-# programs exposed for it.
+# A name that can be a file's: a program's, or a record's.
+plain() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]{0,63}$ ]]; }
+# FILE [MODE]: from standard input, whole or not at all.
+publish() {
+  local new=${1%/*}/.new.$$
+  cat >"$new" && chmod "${2:-644}" "$new" && mv -f "$new" "$1" || { rm -f "$new"; return 1; }
+}
+
+# The record of a name, this session's or the volume's: "mise TOOL VERSION" or
+# "apk PACKAGE VERSION", then its programs, and for Alpine's one "needs
+# PACKAGE..." line, what it takes beyond the toolbox.
 forget() {
   [ -f "$state" ] || return 0
-  { read -r _; while read -r program; do rm -f "$tools/bin/$program"; done; } <"$state"
+  if grep -q '^mise ' "$state"; then
+    { read -r _; while read -r program; do rm -f "$tools/bin/$program"; done; } <"$state"
+    rm -f "$state"
+  else
+    drop
+  fi
+}
+
+# A program of a kept package, $1 of record $2: the system's where it is, else
+# brought back by a child, so that the program keeps the folder, input and
+# environment it was run with, and nothing of ours is in its output.
+stub() {
+  publish "$tools/kept/$1" 755 <<EOF
+#!/bin/sh
+# kept $2
+run() { for _kiri_d in $bindirs; do [ ! -x "\$_kiri_d/$1" ] || exec "\$_kiri_d/$1" "\$@"; done; }
+run "\$@"
+$pkg bring $2 </dev/null >&2 || exit
+run "\$@"
+echo 'pkg: what $2 keeps has no $1' >&2
+exit 127
+EOF
+}
+# The programs a record names; one an older pkg wrote names none.
+programs_of() { sed -n '1d; /^needs /q; p' "$1"; }
+# The stubs of record $1; an older one gets one for its own name.
+restub() {
+  local program programs key=${1##*/}
+  programs=$(programs_of "$1")
+  for program in ${programs:-$key}; do
+    [ -e "$tools/bin/$program" ] || stub "$program" "$key" || return 1
+  done
+}
+# The stubs of record $1, but for the programs named after it.
+unstub() {
+  local key=$1 file line
+  shift
+  for file in $tools/kept/*; do
+    { read -r line; read -r line; } 2>/dev/null <"$file" && [ "$line" = "# kept $key" ] && [[ " $* " != *" ${file##*/} "* ]] && rm -f "$file"
+  done
+  return 0
+}
+
+# Every package of an Alpine record.
+packages_of() {
+  local package word rest
+  { read -r _ package _; echo "$package"; while read -r word rest; do [ "$word" != needs ] || printf '%s\n' $rest; done; } <"$1"
+}
+# The cache's files of the packages named that no kept record needs; with no
+# record left, all of them. A record an older pkg wrote doesn't say what it
+# needs: then only the first one named, its own, goes.
+purge() {
+  local record file name needed=' ' any='' unsure=''
+  for record in $tools/state/*; do
+    grep -q '^apk ' "$record" 2>/dev/null || continue
+    any=1
+    grep -q '^needs ' "$record" || unsure=1
+    needed+="$(packages_of "$record" | tr '\n' ' ')"
+  done
+  [ -n "$any" ] || { rm -f $tools/apk/*.apk; return; }
+  [ -z "$unsure" ] || set -- "$1"
+  for file in $tools/apk/*.apk; do
+    name=${file##*/} name=${name%-*-r*}
+    [[ $needed == *" $name "* || " $* " != *" $name "* ]] || rm -f "$file"
+  done
+}
+# After a download: the older copies of what it replaced.
+prune() {
+  local file copy have packages
+  mapfile -t packages < <(packages_of "$state")
+  have=" $(apk list --installed "${packages[@]}" 2>/dev/null | cut -d' ' -f1 | tr '\n' ' ')"
+  for file in $tools/apk/*.apk; do
+    copy=${file##*/} copy=${copy%.*.apk}
+    [[ $have != *" ${copy%-*-r*}-"[0-9]* || $have == *" $copy "* ]] || rm -f "$file"
+  done
+}
+# The volume's record of Alpine's $state: its stubs, itself and its downloads.
+drop() {
+  local packages record
+  packages=$(packages_of "$state")
+  unstub "${state##*/}"
   rm -f "$state"
+  purge $packages
+  # Some may be another kept package's too (mosh brings openssh's): its again.
+  for record in $tools/state/*; do
+    ! grep -q '^apk ' "$record" 2>/dev/null || restub "$record"
+  done
+  return 0
+}
+
+# What stands in the system's folders of programs.
+listed() {
+  local folder file
+  for folder in $bindirs; do
+    for file in "$folder"/*; do [ ! -x "$file" ] || echo "${file##*/}"; done
+  done | sort -u
+}
+# What $apk takes beyond the toolbox, itself included.
+needed() { apk query --installed --recursive --fields name "$apk" 2>/dev/null | sed -n 's/^Name: //p' | grep -vxF -f $base; }
+# The programs of $apk, $1 being what was listed before: those that appeared,
+# those that are or lead to a file of it or of what it needs (a trigger links
+# psql and java, and did already if an install was interrupted), $cmd, and those
+# its record had; those that are there, and none the toolbox has of its own,
+# which come first on PATH.
+brought() {
+  local after files program packages
+  after=$(listed)
+  mapfile -t packages < <(needed)
+  # (Without --no-network, apk would look for the indexes first: 10 s offline.)
+  {
+    comm -13 <(echo "$1") <(echo "$after")
+    files=$(apk info --no-network -L "${packages[@]}" 2>/dev/null)
+    sed -nE 's,^(usr/)?(local/)?s?bin/([^/]+)$,\3,p' <<<"$files"
+    for program in $(grep -vxF -f $own <<<"$after"); do
+      ! grep -qxF -- "$(readlink -f "$(type -P -- "$program")" | cut -c2-)" <<<"$files" || echo "$program"
+    done
+    echo "$cmd"
+    ! grep -q "^apk $apk " "$state" 2>/dev/null || programs_of "$state"
+  } | grep -xF -f <(echo "$after") | grep -vxF -f $own | sort -u
 }
 
 # Why mise can't give its $mise on this machine, if the table says so.
@@ -191,7 +359,7 @@ by_mise() {
   {
     echo "mise $mise ${where##*/}"
     for file in "${bins[@]}"; do expose "$file" && echo "${file##*/}"; done
-  } >"$state"
+  } | publish "$state"
   # A privileged target's session, and a pod's, have no volume to keep it in.
   mountpoint -q $tools && file= || file=", for this session only"
   if [ -n "$tty" ]; then
@@ -208,11 +376,16 @@ by_mise() {
 }
 
 by_apk() {
-  local version file had=
+  local version file had='' before kept
+  reuse
   apk info -e "$apk" >/dev/null && had=1
-  if ! quiet "installing $apk from Alpine's packages" apk add --update-cache --cache-dir $tools/apk "$apk"; then
+  before=$(listed)
+  # apk takes a cached file by its name and size: what is kept is fetched again
+  # where the install fails.
+  if ! quiet "installing $apk from Alpine's packages" apk add --update-cache --cache-dir $tools/apk "$apk" &&
+    ! { grep -q '^apk ' "$state" 2>/dev/null && resolves && fetch "installing $apk again"; }; then
     # apk still wants one it could not download, and every later install would fail on it.
-    [ -n "$had" ] || apk del "$apk" >/dev/null 2>&1
+    [ -n "$had" ] || offline apk del --no-network "$apk" >/dev/null 2>&1
     return 1
   fi
   version=$(apk list --installed "$apk" 2>/dev/null | head -n 1 | cut -d' ' -f1)
@@ -220,22 +393,98 @@ by_apk() {
   if [ -n "$file" ] && ! runs "$file"; then
     log=
     fail "Alpine's $apk does not run here"
-    quiet "removing $apk" apk del "$apk"
+    offline quiet "removing $apk" apk del --no-network --cache-dir $tools/apk "$apk"
     return 1
   fi
-  record_apk "$version"
+  keep_apk "$(brought "$before")" && kept='kept for later sessions' || kept='for this session only'
   if [ -n "$tty" ]; then
-    echo "$good ${version:-$apk} ${dim}from Alpine's packages, for this session only$off" >&2
+    echo "$good ${version:-$apk} ${dim}from Alpine's packages, $kept$off" >&2
   else
-    say "${version:-$apk} installed from Alpine's packages, for this session only"
+    say "${version:-$apk} installed from Alpine's packages, $kept"
   fi
 }
 
-# This session's record of a package, and the volume's of what `restore` brings
-# back to later ones: never over mise's, which every session shares.
-record_apk() {
-  mkdir -p $ours && echo "apk $apk ${1#"$apk"-}" >"$mine"
-  grep -q '^mise ' "$state" 2>/dev/null || cp "$mine" "$state"
+# This session's record of $apk, and with a volume the one later sessions bring
+# it back by, with a stub for each of its programs, named here: never over a
+# record or a program of mise's. 1: it is this session's only, which it is too
+# with no program to stand for.
+keep_apk() {
+  local version program programs=() needs key=${state##*/}
+  version=$(apk list --installed "$apk" 2>/dev/null | head -n 1 | cut -d' ' -f1)
+  version=${version#"$apk"-}
+  mkdir -p $ours && echo "apk $apk $version" >"$mine"
+  mountpoint -q $tools && plain "$key" && ! grep -q '^mise ' "$state" 2>/dev/null || return 1
+  for program in $1; do plain "$program" && [ ! -e "$tools/bin/$program" ] && programs+=("$program"); done
+  [ ${#programs[@]} -gt 0 ] || { ! grep -q '^apk ' "$state" 2>/dev/null || { unstub "$key"; rm -f "$state"; }; return 1; }
+  needs=$(needed)
+  mkdir -p $tools/kept && printf '%s\n' "apk $apk $version" "${programs[@]}" "needs $(echo $needs)" | publish "$state" || return 1
+  restub "$state" || return 1
+  unstub "$key" "${programs[@]}"
+}
+
+# $apk from the volume's cache, with no network: 1, and apk's world as it was,
+# where it can't.
+cached() {
+  local had='' code
+  apk info -e "$apk" >/dev/null && had=1
+  offline quiet "bringing back $apk" apk add --no-network --cache-dir $tools/apk "$apk"
+  code=$?
+  [ $code = 0 ] || [ -n "$had" ] || offline apk del --no-network "$apk" >/dev/null 2>&1
+  return $code
+}
+
+# $apk from the network into a folder of its own, $1 said meanwhile: no copy in
+# the cache is trusted, and it loses nothing unless apk is done.
+fetch() {
+  local code
+  new=$tools/new
+  rm -rf $new && mkdir $new || return 1
+  quiet "$1" apk add --update-cache --cache-dir $new "$apk" 9>&-
+  code=$?
+  [ $code != 0 ] || mv -f $new/* $tools/apk/
+  rm -rf $new
+  return $code
+}
+
+# For a stub: the package of record $1, back in this session.
+bring() {
+  local key=$1 source before had='' version
+  plain "$key" || return 127
+  state=$tools/state/$key mine=$ours/$key cmd=$key hush=1
+  exec 9>$tools/lock
+  flock -n 9 || quiet "waiting for another install" flock 9
+  online
+  rm -rf $tools/new
+  { read -r source apk _ <"$state"; } 2>/dev/null && [ "$source" = apk ] || {
+    fail "$key was removed: pkg install $key keeps it again"
+    return 127
+  }
+  # Another brought it back while this one waited.
+  [ ! -f "$mine" ] || ! apk info -e "$apk" >/dev/null || return 0
+  before=$(listed)
+  if ! cached; then
+    # (Asked first: apk would take 20 s to find there is no network.)
+    if ! quiet "fetching $apk again" resolves 9>&-; then
+      fail "$key is kept, but its files are missing or too old, and this target has no network"
+      say "from outside: kiri debug --tools $key ${KIRI_DEBUG_TARGET:-TARGET}"
+      return 127
+    fi
+    apk info -e "$apk" >/dev/null && had=1
+    if ! fetch "fetching $apk again"; then
+      [ -n "$had" ] || offline apk del --no-network "$apk" >/dev/null 2>&1
+      shown
+      fail "$key is kept, but Alpine's $apk could not be installed"
+      say "to stop keeping it: pkg remove $key"
+      return 127
+    fi
+    keep_apk "$(brought "$before")"
+    prune
+    version=$(apk list --installed "$apk" 2>/dev/null | head -n 1 | cut -d' ' -f1)
+    [ -z "$tty" ] || say "$apk ${version#"$apk"-} fetched again: the kept copy did not fit this toolbox"
+    return 0
+  fi
+  keep_apk "$(brought "$before")"
+  return 0
 }
 
 # NAME[@VERSION].
@@ -277,6 +526,7 @@ install_one() {
       return 1
     fi
   fi
+  ! grep -qxF -e "$apk" $base 2>/dev/null || { say "$name is in the toolbox already"; return 0; }
   by_apk && return
   if [ -z "$tty" ]; then
     say "neither mise nor Alpine could give $name"
@@ -316,6 +566,21 @@ if [ "${1-}" = which ]; then
   else exit 1; fi
   exit
 fi
+# What is recorded reads as well without root.
+if [ "${1-}" = list ] || [ "${1-}" = ls ]; then
+  for state in $tools/state/* $ours/*; do
+    [ -f "$state" ] || continue
+    read -r source package version <"$state"
+    only=
+    if [[ $state == "$ours"/* ]]; then
+      ! grep -q '^apk ' "$tools/state/${state##*/}" 2>/dev/null || continue
+      only='  this session only'
+    fi
+    printf '%-14s %-5s %s %s%s\n' "${state##*/}" "$source" "$package" "$version" "$only"
+  done
+  exit 0
+fi
+[ "${1-}" != bring ] || [ -w $tools ] || { fail "${2-} is kept, but bringing it back needs root"; exit 127; }
 mkdir -p $tools/bin $tools/state $tools/apk 2>/dev/null && [ -w $tools ] || { fail "can't write $tools: pkg needs a session that is root"; exit 1; }
 
 case ${1-} in
@@ -342,12 +607,18 @@ case ${1-} in
     for name; do
       case $name in -*) fail "$name is no tool's name"; code=1; continue ;; esac
       names "$name"
-      # This session's package, else what mise keeps for all. A removal that
-      # fails keeps its record, to try again.
-      if [ -f "$mine" ]; then
-        read -r _ package _ <"$mine"
-        ! apk info -e "$package" >/dev/null || quiet "removing $name" apk del "$package" 9>&- || { shown; fail "$name was not removed"; code=1; continue; }
-        rm -f "$mine"
+      reuse
+      # Alpine's, installed here, kept, or both; else what mise keeps for all.
+      # A removal that fails keeps its records, to try again.
+      if [ -f "$mine" ] || grep -q '^apk ' "$state" 2>/dev/null; then
+        if [ -f "$mine" ]; then
+          read -r _ package _ <"$mine"
+          # (A package of the toolbox's own, which an older pkg may have recorded, stays.)
+          ! apk info -e "$package" >/dev/null || grep -qxF -e "$package" $base 2>/dev/null ||
+            offline quiet "removing $name" apk del --no-network --cache-dir $tools/apk "$package" || { shown; fail "$name was not removed"; code=1; continue; }
+          rm -f "$mine"
+        fi
+        ! grep -q '^apk ' "$state" 2>/dev/null || drop
       elif grep -q '^mise ' "$state" 2>/dev/null; then
         read -r _ package version <"$state"
         quiet "removing $name" mise uninstall "$package@$version" 9>&- || { shown; fail "$name was not removed"; code=1; continue; }
@@ -361,34 +632,48 @@ case ${1-} in
     done
     exit $code
     ;;
-  list | ls)
-    for state in $tools/state/* $ours/*; do
-      [ -f "$state" ] || continue
-      read -r source package version <"$state"
-      # The volume's record of a package is for `restore`, not of this session.
-      [[ $source != apk || $state == "$ours"/* ]] || continue
-      printf '%-14s %-5s %s %s\n' "${state##*/}" "$source" "$package" "$version"
-    done
-    ;;
   # For --tools, at a session's start: what Alpine gave the throwaway install
   # comes back from the volume's cache, with no network needed.
   restore)
     shift
     locked
+    hush=1
     for wanted; do
       split "$wanted"
       names "$name"
-      [ -f "$state" ] || continue
-      read -r source package _ <"$state"
-      [ "$source" = apk ] || continue
-      # apk warns of the repositories it can't reach, even told not to: only a failure is worth saying.
-      apk=$package
-      if said=$(apk add --no-network --cache-dir $tools/apk "$package" 2>&1 9>&-); then
-        record_apk "$(apk list --installed "$package" 2>/dev/null | head -n 1 | cut -d' ' -f1)"
+      reuse
+      if [ -f "$state" ]; then
+        read -r source package _ <"$state"
+        [ "$source" = apk ] || continue
+        apk=$package
       else
-        say "could not bring back $package: $said"
+        # One with no program to keep has no record, only its download.
+        compgen -G "$tools/apk/$apk-[0-9]*.apk" >/dev/null || continue
+      fi
+      before=$(listed)
+      # apk warns of the repositories it can't reach, even told not to: only a failure is worth saying.
+      if cached; then
+        keep_apk "$(brought "$before")"
+      else
+        say "could not bring back $package: $(cat "$log")"
       fi
     done
+    ;;
+  # What a stub runs.
+  bring)
+    bring "${2-}"
+    exit
+    ;;
+  # For a session's start: stubs for the records an older pkg wrote, which name
+  # no program but themselves.
+  stubs)
+    mkdir -p $tools/kept
+    for state in $tools/state/*; do
+      key=${state##*/}
+      { read -r source _ && ! read -r _; } 2>/dev/null <"$state" && [ "$source" = apk ] && plain "$key" &&
+        [ ! -e "$tools/kept/$key" ] && restub "$state"
+    done
+    exit 0
     ;;
   *)
     echo "$usage" >&2

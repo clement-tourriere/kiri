@@ -3558,7 +3558,7 @@ section "kiri debug"
 NO_NETWORK=''
 # shellcheck disable=SC2034
 curl -fsS -m 10 -o /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/ 2>/dev/null || NO_NETWORK="dl-cdn.alpinelinux.org can't be reached"
-DEBUG_TESTS="debug-targets-running debug-joins debug-target-link debug-scratch-root debug-network debug-pids debug-nonroot-target debug-privileged-target debug-in-target debug-in-target-folder debug-shell-folders debug-toolbox-folder debug-exit-code debug-piped-script debug-stdout-clean debug-stopped-snapshot debug-stopped-symlink debug-stopped-environ debug-stopped-volume debug-stopped-note debug-stopped-exit-code debug-stopped-discarded debug-stopped-stays debug-paused debug-killed-removes debug-killed-swept debug-pid-host-refused debug-pid-host-code debug-no-such debug-no-such-code debug-crash-loop debug-name-prefers-container debug-container-or-image debug-image-root debug-image-id debug-image-scratch debug-image-broken debug-image-volume debug-image-unchanged debug-image-pulled debug-image-option-refused debug-nothing-left debug-tty debug-tty-colours debug-tty-exit-code debug-tty-prompt debug-toolbox-built debug-tools-install debug-tools-kept debug-tools-version debug-tools-offline debug-offer-which debug-offer-yes debug-offer-no debug-offer-unknown debug-offer-target debug-offer-no-terminal debug-offer-unfit debug-shell-prompt debug-shell-copy debug-shell-by-name debug-shell-list debug-shell-given debug-shell-history debug-shell-quiet-pkg debug-shell-no-color debug-shell-piped debug-tools-planted debug-in-target-caps debug-tools-privileged debug-env-dash debug-default-platform debug-interrupted debug-network-container debug-network-container-gone debug-stopped-lost-bind"
+DEBUG_TESTS="debug-targets-running debug-joins debug-target-link debug-scratch-root debug-network debug-pids debug-nonroot-target debug-privileged-target debug-in-target debug-in-target-folder debug-shell-folders debug-toolbox-folder debug-exit-code debug-piped-script debug-stdout-clean debug-stopped-snapshot debug-stopped-symlink debug-stopped-environ debug-stopped-volume debug-stopped-note debug-stopped-exit-code debug-stopped-discarded debug-stopped-stays debug-paused debug-killed-removes debug-killed-swept debug-pid-host-refused debug-pid-host-code debug-no-such debug-no-such-code debug-crash-loop debug-name-prefers-container debug-container-or-image debug-image-root debug-image-id debug-image-scratch debug-image-broken debug-image-volume debug-image-unchanged debug-image-pulled debug-image-option-refused debug-nothing-left debug-tty debug-tty-colours debug-tty-exit-code debug-tty-prompt debug-toolbox-built debug-tools-install debug-tools-kept debug-tools-version debug-tools-offline debug-offer-which debug-offer-yes debug-keep-offered debug-keep-removed debug-keep-installs debug-keep-one-record debug-keep-shared debug-keep-toolbox debug-keep-offline debug-keep-psql debug-keep-cwd debug-keep-xargs debug-keep-login debug-keep-missing debug-keep-damaged debug-offer-no debug-offer-unknown debug-offer-target debug-offer-no-terminal debug-offer-unfit debug-shell-prompt debug-shell-copy debug-shell-by-name debug-shell-list debug-shell-given debug-shell-history debug-shell-quiet-pkg debug-shell-no-color debug-shell-piped debug-keep-prompt debug-keep-same-second debug-keep-target debug-keep-old-record debug-keep-remove-offline debug-keep-forgotten debug-tools-planted debug-in-target-caps debug-tools-privileged debug-env-dash debug-default-platform debug-interrupted debug-network-container debug-network-container-gone debug-stopped-lost-bind"
 if [ -x "$KIRI" ]; then
 KQ=$(printf %q "$KIRI")
 DBG="$KQ debug --toolbox alpine:latest"
@@ -3794,8 +3794,9 @@ needs tty t debug-tty-prompt "banner [kiri debug e2e-dbg] /target" bash -c "o=\$
 # `pkg`, in that toolbox: node from mise, sqlite from Alpine's packages. The
 # volume they are kept in is left as it was found.
 needs own-tools t debug-tools-install "mise alpine v20 3" bash -c "o=\$($KQ debug e2e-dbg-web -- sh -c 'pkg install node@20 sqlite && echo \$(node -v | cut -d. -f1) \$(sqlite3 --version | cut -c1)' < /dev/null 2>&1); [[ \$o == *'installed from mise'* ]] && printf 'mise '; [[ \$o == *\"installed from Alpine's\"* ]] && printf 'alpine '; echo \"\$o\" | tail -1"
-# What mise installed stays for the next session; Alpine's package does not.
-needs own-tools t debug-tools-kept "v20 gone" bash -c "$KQ debug e2e-dbg-web -- sh -c 'echo \$(node -v | cut -d. -f1) \$(command -v sqlite3 || echo gone)' < /dev/null"
+# What mise installed stays for the next session, as does Alpine's package: a
+# stub until it is run.
+needs own-tools t debug-tools-kept "v20 /kiri-tools/kept/sqlite3" bash -c "$KQ debug e2e-dbg-web -- sh -c 'echo \$(node -v | cut -d. -f1) \$(command -v sqlite3 || echo gone)' < /dev/null"
 needs own-tools t debug-tools-version "mise can't give node@0.0.1" bash -c "$KQ debug e2e-dbg-web -- pkg install node@0.0.1 < /dev/null"
 # --tools reaches a target with no network, and the target's own mise files,
 # which ask for other versions, are never read: neither in /target nor from a
@@ -3813,12 +3814,35 @@ NO_TTY_NETWORK=${NO_TTY:-$NO_NETWORK}
 # shellcheck disable=SC2034
 NO_TTY_OWN_TOOLS=${NO_TTY:-$NO_OWN_TOOLS}
 needs tty-own-tools t debug-offer-yes "Install Alpine's ncdu? ncdu 1 rc=0" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' '\\n' | grep -o \"Install Alpine's ncdu?\\|^ncdu [0-9]\\|rc=[0-9]*\" | tr '\n' ' '" "$DBG_TYPED"
+# What the offer installed is kept too, until removed.
+needs tty-own-tools t debug-keep-offered "/kiri-tools/kept/ncdu removed ncdu" bash -c "$KQ debug e2e-dbg-web -- sh -c 'command -v ncdu; pkg remove ncdu' < /dev/null 2>&1 | sed 's/^pkg: //' | tr '\n' ' ' | sed 's/ \$//'"
+needs tty-own-tools t debug-keep-removed "none" bash -c "$KQ debug e2e-dbg-web -- sh -c 'command -v ncdu || echo none' < /dev/null"
+# Alpine's packages, installed once, run in later sessions: from the volume's
+# cache, with no network, and nothing of kiri's in their output.
+needs own-tools t debug-keep-installs "2" bash -c "$KQ debug e2e-dbg-web -- pkg install nvim psql < /dev/null 2>&1 | grep -c 'kept for later sessions'"
+# Under another of its names, or installed again: one record, every program.
+needs own-tools t debug-keep-one-record "1 1" bash -c "$KQ debug e2e-dbg-web -- sh -c 'pkg install psql postgresql18-client >/dev/null 2>&1; echo \$(ls /kiri-tools/state | grep -c -x \"psql\\|postgresql18-client\") \$(ls /kiri-tools/kept | grep -c -x pg_dump)' < /dev/null"
+# mosh brings openssh's programs too: removing it leaves those openssh keeps.
+needs own-tools t debug-keep-shared "OpenSSH" bash -c "$KQ debug e2e-dbg-web -- sh -c 'pkg install openssh-client-default; pkg install mosh; pkg remove mosh' < /dev/null >/dev/null 2>&1; $KQ debug e2e-dbg-offline -- ssh -V < /dev/null 2>&1 | grep -o '^OpenSSH'; $KQ debug e2e-dbg-web -- pkg remove openssh-client-default < /dev/null >/dev/null 2>&1"
+# What the toolbox has comes first on PATH: nothing to keep.
+needs own-tools t debug-keep-toolbox "pkg: tcpdump is in the toolbox already rc=0 session-only none" bash -c "$KQ debug e2e-dbg-web -- sh -c 'pkg install tcpdump; echo rc=\$?; pkg install findutils 2>&1 | grep -o \"for this session only\" | sed \"s/for this session only/session-only/\"; ls /kiri-tools/state/findutils 2>/dev/null || echo none' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ \$//'"
+needs own-tools t debug-keep-offline "NVIM v0 quiet" bash -c "e=\$(mktemp); o=\$($KQ debug e2e-dbg-offline -- nvim --version < /dev/null 2>\$e); echo \"\$(echo \"\$o\" | head -n 1 | cut -d. -f1) \$([ -s \$e ] && cat \$e || echo quiet)\"; rm -f \$e"
+needs own-tools t debug-keep-psql "psql (PostgreSQL) quick=1" bash -c "$KQ debug e2e-dbg-offline -- bash -c 'a=\$EPOCHSECONDS; psql --version | cut -d\" \" -f1-2; echo quick=\$((EPOCHSECONDS - a < 5))' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ \$//'"
+# The folder it runs in, which only the target has, its input and status stay.
+needs own-tools t debug-keep-cwd "['of-sub'] typed rc=3" bash -c "$KQ debug e2e-dbg-offline -- sh -c 'echo of-sub >/target/sub/marker; cd /target/sub && echo typed | nvim --headless -c \"echo readfile(\\\"marker\\\")\" -c %print -c \"cq 3\" - >/tmp/o 2>&1; rc=\$?; echo \$(grep -ow \"..of-sub..\\|typed\" /tmp/o) rc=\$rc' < /dev/null"
+needs own-tools t debug-keep-xargs "4" bash -c "$KQ debug e2e-dbg-offline -- sh -c 'seq 4 | xargs -P 4 -I{} pg_dump --version' < /dev/null 2>/dev/null | grep -c PostgreSQL"
+# `sh -l`, and tmux's panes, run /etc/profile, which sets PATH anew.
+needs own-tools t debug-keep-login "/kiri-tools/kept/nvim 1" bash -c "$KQ debug e2e-dbg-offline -- sh -l -c 'echo \$(command -v nvim) \$(echo \$PATH | tr : \"\\n\" | grep -c -x /kiri-tools/kept)' < /dev/null"
+# A download that is gone and no network: said at once.
+needs own-tools t debug-keep-missing "no-network rc=127 quick=1" bash -c "$KQ debug e2e-dbg-offline -- sh -c 'mkdir /tmp/aside && mv /kiri-tools/apk/neovim-[0-9]* /tmp/aside/; a=\$(date +%s); nvim --version 2>&1 | grep -o \"has no network\" | sed \"s/has no network/no-network/\"; nvim --version >/dev/null 2>&1; echo rc=\$? quick=\$((\$(date +%s) - a < 20)); mv /tmp/aside/* /kiri-tools/apk/' < /dev/null | tr '\n' ' ' | sed 's/ \$//'"
+# One damaged, its size the same, is fetched again where there is a network.
+needs own-tools t debug-keep-damaged "NVIM v0 NVIM v0" bash -c "$KQ debug e2e-dbg-web -- sh -c 'f=\$(ls /kiri-tools/apk/neovim-[0-9]*); head -c \$(stat -c %s \$f) /dev/urandom >\$f; nvim --version | head -n 1 | cut -d. -f1' < /dev/null 2>/dev/null | tr '\n' ' '; $KQ debug e2e-dbg-offline -- nvim --version < /dev/null | head -n 1 | cut -d. -f1"
 needs tty-network t debug-offer-no "[Y/n] n rc=127" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' 'n\\n' | grep -o '\[Y/n\] n\|rc=[0-9]*' | tr '\n' ' '" "$DBG_TYPED"
 needs tty-network t debug-offer-unknown "kiri-no-such: command not found rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'kiri-no-such; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o 'kiri-no-such: command not found\|rc=127' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
 # A tool this machine can't have is refused in a line, with nothing asked.
 needs tty-network t debug-offer-unfit "kirifake: mise has kirifake for darwin only rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'echo \"kirifake mise has kirifake for darwin only\" >>/etc/kiri/mise-unready; kirifake; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o '^✗ kirifake: mise has kirifake for darwin only\|^rc=127' | sed 's/^✗ //' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
 # The target's own program runs by its name, in the folder one is in.
-$D run -d --name e2e-dbg-own -w /srv alpine sh -c 'printf "#!/bin/sh\necho of-the-target in \$(pwd)\n" >/usr/bin/ncdu; chmod 755 /usr/bin/ncdu; exec sleep 600' >/dev/null
+$D run -d --name e2e-dbg-own -w /srv alpine sh -c 'printf "#!/bin/sh\necho of-the-target in \$(pwd)\n" >/usr/bin/ncdu; printf "#!/bin/sh\necho of-the-target psql\n" >/usr/bin/psql; chmod 755 /usr/bin/ncdu /usr/bin/psql; exec sleep 600' >/dev/null
 needs tty-network t debug-offer-target "of-the-target in /srv rc=0 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-own 'ncdu; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o '^of-the-target in /srv\|^rc=0' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
 # Without a terminal at the prompt, as any shell: a command, and a piped one.
 needs network t debug-offer-no-terminal "command=127 piped=127 asked=0" bash -c "a=\$($KQ debug e2e-dbg-web -- ncdu < /dev/null 2>&1); c=\$?; b=\$(echo 'ncdu; echo piped=\$?' | $KQ debug e2e-dbg-web 2>&1); echo \"command=\$c \$(echo \"\$b\" | grep -o 'piped=[0-9]*') asked=\$(echo \"\$a\$b\" | grep -c 'Y/n')\""
@@ -3837,6 +3861,18 @@ needs tty-own-tools t debug-shell-history "kept=1 secrets=0" bash -c "bash -c \"
 needs tty-own-tools t debug-shell-quiet-pkg "from Alpine's packages noise=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'pkg install ncdu; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -m 1 -o \"from Alpine's packages\") noise=\$(echo \"\$o\" | grep -c 'fetch http\|Installing ncdu')\"" "$DBG_TYPED"
 needs tty-network t debug-shell-no-color "greeted colours=0" bash -c "o=\$( (sleep 4; printf 'l /target/etc; nosuch\n'; sleep 2; printf 'exit\n') | NO_COLOR=1 $PTY $KQ debug e2e-dbg-own); e=\$(printf '\033'); [[ \$o == *'kiri debug'* ]] && printf 'greeted '; echo \"colours=\$(printf %s \"\$o\" | grep -cE \"\$e\\[([0-9;]*;)?(3[0-7]|38|4[0-7]|48|9[0-7])(;[0-9;]*)?m\")\""
 needs network t debug-shell-piped same bash -c "o=\$(mktemp) e=\$(mktemp); printf 'echo hi; echo \$0; command -v zle || echo none\n' | $KQ debug e2e-dbg-web >\$o 2>\$e && printf 'hi\nbash\nnone\n' | cmp - \$o && [ ! -s \$e ] && echo same || cat \$o \$e; rm -f \$o \$e"
+# At a prompt: named in the greeting, run with nothing asked, the editor from
+# the start; the target's own program of a name still wins until it is back.
+needs tty-own-tools t debug-keep-prompt "kept nvim psql EDITOR=nvim NVIM asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-offline 'echo EDITOR=\$EDITOR; nvim --version; echo rc=\$?'); echo \$(echo \"\$o\" | grep -m 1 '^ *kept ' | grep -ow 'kept\\|nvim\\|psql') \$(echo \"\$o\" | grep -m 1 -o '^EDITOR=nvim') \$(echo \"\$o\" | grep -m 1 -o 'NVIM') asked=\$(echo \"\$o\" | grep -c 'Y/n')" "$DBG_TYPED"
+needs tty-own-tools t debug-keep-same-second "left=0" bash -c "bash -c \"\$0\" _ e2e-dbg-offline 'd=/kiri-tools/kept; echo exit 0 >\$d/zz-e2e; chmod 755 \$d/zz-e2e; m=\$(stat -c %Y \$d)
+rm \$d/zz-e2e; touch -d @\$m \$d
+echo left=\$+commands[zz-e2e] rc=0' | grep -m 1 -o '^left=[01]'" "$DBG_TYPED"
+needs tty-own-tools t debug-keep-target "of-the-target psql" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'psql; echo rc=\$?' | grep -m 1 -o '^of-the-target psql'" "$DBG_TYPED"
+# A volume an older pkg wrote has a record of one line and no stub.
+needs own-tools t debug-keep-old-record "NVIM v0" bash -c "$KQ debug e2e-dbg-web -- sh -c 'echo \"apk neovim 0.1-r0\" >/kiri-tools/state/nvim; rm /kiri-tools/kept/nvim' < /dev/null; $KQ debug e2e-dbg-offline -- nvim --version < /dev/null | head -n 1 | cut -d. -f1"
+# Removing needs no network, and waits for none.
+needs own-tools t debug-keep-remove-offline "removed quick=1" bash -c "$KQ debug e2e-dbg-offline -- bash -c 'psql --version >/dev/null; a=\$EPOCHSECONDS; pkg remove psql 2>&1 | grep -o removed | head -n 1; echo quick=\$((EPOCHSECONDS - a < 5))' < /dev/null | tr '\n' ' ' | sed 's/ \$//'"
+needs own-tools t debug-keep-forgotten "none 0" bash -c "$KQ debug e2e-dbg-web -- pkg remove nvim psql sqlite ncdu < /dev/null >/dev/null 2>&1; $KQ debug e2e-dbg-web -- sh -c 'echo \$(command -v nvim psql pg_dump sqlite3 || echo none) \$(ls /kiri-tools/apk | grep -c apk\$)' < /dev/null"
 $D rm -f e2e-dbg-copy >/dev/null 2>&1
 $D rm -f e2e-dbg-offline e2e-dbg-own >/dev/null 2>&1
 [ -n "$DBG_HAD_TOOLS" ] || $D volume rm kiri-debug-tools >/dev/null 2>&1
