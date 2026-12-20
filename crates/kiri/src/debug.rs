@@ -175,6 +175,8 @@ if [ -n "${KIRI_DEBUG_SHARED-}" ]; then
   [ -z "$theirs" ] || [ "$theirs" = "$(readlink /proc/self/ns/net 2>/dev/null)" ] ||
     echo "kiri: the target is still on the network its --network container had before restarting: this session is on the new one" >&2
 fi
+# A terminal's default names 8 colours: 256, as in the window's own terminals.
+[ "${TERM-}" != xterm ] || export TERM=xterm-256color
 export PS1="[kiri debug $KIRI_DEBUG_TARGET] \w \\\$ "
 export PROMPT_COMMAND="PS1='$PS1'"
 # What --tools installed from Alpine's packages, which the volume has cached.
@@ -1967,6 +1969,11 @@ mod tests {
         let (out, _) = sh(&dir, PRELUDE, &["sh", "-c", "echo \"$PS1|$PROMPT_COMMAND\"; command -v in-target"], &[], "");
         let prompt = "[kiri debug web] \\w \\$ ";
         assert_eq!(out, format!("{prompt}|PS1='{prompt}'\n{}/bin/in-target\n", dir.display()));
+        // 256 colours for a terminal's default; a toolbox's own choice stays.
+        for (term, then) in [("xterm", "xterm-256color"), ("vt100", "vt100")] {
+            let (out, _) = sh(&dir, PRELUDE, &["sh", "-c", "echo $TERM"], &[("TERM", term)], "");
+            assert_eq!(out.trim_end(), then);
+        }
         // A shell starts in /target; a command where the toolbox does.
         let (out, _) = sh(&dir, PRELUDE, &[], &[], "pwd -L\n");
         assert_eq!(out, format!("{}/target\n", dir.display()));
