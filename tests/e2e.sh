@@ -3558,7 +3558,7 @@ section "kiri debug"
 NO_NETWORK=''
 # shellcheck disable=SC2034
 curl -fsS -m 10 -o /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/ 2>/dev/null || NO_NETWORK="dl-cdn.alpinelinux.org can't be reached"
-DEBUG_TESTS="debug-targets-running debug-joins debug-target-link debug-scratch-root debug-network debug-pids debug-nonroot-target debug-privileged-target debug-in-target debug-exit-code debug-piped-script debug-stdout-clean debug-stopped-snapshot debug-stopped-symlink debug-stopped-environ debug-stopped-volume debug-stopped-note debug-stopped-exit-code debug-stopped-discarded debug-stopped-stays debug-paused debug-killed-removes debug-killed-swept debug-pid-host-refused debug-pid-host-code debug-no-such debug-no-such-code debug-crash-loop debug-name-prefers-container debug-container-or-image debug-image-root debug-image-id debug-image-scratch debug-image-broken debug-image-volume debug-image-unchanged debug-image-pulled debug-image-option-refused debug-nothing-left debug-tty debug-tty-colours debug-tty-exit-code debug-tty-prompt debug-toolbox-built debug-tools-install debug-tools-kept debug-tools-version debug-tools-offline debug-offer-which debug-offer-yes debug-offer-no debug-offer-unknown debug-offer-target debug-offer-no-terminal debug-tools-planted debug-in-target-caps debug-tools-privileged debug-env-dash debug-default-platform debug-interrupted debug-network-container debug-network-container-gone debug-stopped-lost-bind"
+DEBUG_TESTS="debug-targets-running debug-joins debug-target-link debug-scratch-root debug-network debug-pids debug-nonroot-target debug-privileged-target debug-in-target debug-in-target-folder debug-shell-folders debug-toolbox-folder debug-exit-code debug-piped-script debug-stdout-clean debug-stopped-snapshot debug-stopped-symlink debug-stopped-environ debug-stopped-volume debug-stopped-note debug-stopped-exit-code debug-stopped-discarded debug-stopped-stays debug-paused debug-killed-removes debug-killed-swept debug-pid-host-refused debug-pid-host-code debug-no-such debug-no-such-code debug-crash-loop debug-name-prefers-container debug-container-or-image debug-image-root debug-image-id debug-image-scratch debug-image-broken debug-image-volume debug-image-unchanged debug-image-pulled debug-image-option-refused debug-nothing-left debug-tty debug-tty-colours debug-tty-exit-code debug-tty-prompt debug-toolbox-built debug-tools-install debug-tools-kept debug-tools-version debug-tools-offline debug-offer-which debug-offer-yes debug-offer-no debug-offer-unknown debug-offer-target debug-offer-no-terminal debug-offer-unfit debug-shell-prompt debug-shell-copy debug-shell-by-name debug-shell-list debug-shell-given debug-shell-history debug-shell-quiet-pkg debug-shell-no-color debug-shell-piped debug-tools-planted debug-in-target-caps debug-tools-privileged debug-env-dash debug-default-platform debug-interrupted debug-network-container debug-network-container-gone debug-stopped-lost-bind"
 if [ -x "$KIRI" ]; then
 KQ=$(printf %q "$KIRI")
 DBG="$KQ debug --toolbox alpine:latest"
@@ -3627,6 +3627,97 @@ t debug-nonroot-target "only-mine" bash -c "$DBG e2e-dbg-user -- cat /proc/1/roo
 t debug-privileged-target "priv-marker" bash -c "$DBG e2e-dbg-priv -- cat /proc/1/root/marker < /dev/null"
 # The target's own program, with its environment; the toolbox has no nginx.
 t debug-in-target "nginx version: nginx/ set" bash -c "$DBG e2e-dbg-web -- sh -c 'echo \$(in-target nginx -v 2>&1 | cut -d/ -f1)/ \$(in-target sh -c \"test -n \\\"\\\$NGINX_VERSION\\\" && echo set\")' < /dev/null"
+# In a folder that is gone nothing runs, and NAME=VALUE is taken as `env` does.
+needs kiri-toolbox t debug-in-target-folder "given=1 gone=126" bash -c "$KQ debug e2e-dbg-web -- sh -c 'cd /target/tmp && echo given=\$(in-target E2E=1 sh -c \"echo \\\$E2E\"); mkdir gone && cd gone && rmdir ../gone; in-target pwd 2>/dev/null; echo gone=\$?' < /dev/null | tr '\n' ' ' | sed 's/ \$//'"
+# The shell is in the folder its prompt says, after every way of moving, in one
+# that was removed, renamed or replaced under it too: lines for an interactive
+# zsh, which compares the folder's device and inode with the prompt after each.
+dbg_folders() {
+  cat <<'ZSH'
+unsetopt prompt_sp prompt_cr; unset HISTFILE; PROMPT= PROMPT2= PROMPT_EOL_MARK=; COLUMNS=250
+t=/target/tmp/kiri-folders n=0 bad=0 armed=0
+_id() { local -a s; zstat -A s -- $1 2>/dev/null; print -r -- "$s[1]:$s[2]" }
+_check() {
+  local code=$? claim=$psvar[5] dir=$psvar[2] real=$(_id /proc/self/cwd) said
+  (( armed )) || return 0
+  case $claim in
+    '') said=$(_id /target$dir) ;;
+    toolbox:) said=$(_id $dir) ;;
+    gone:) said=$held ;;
+  esac
+  [[ $real == $said ]] || { print -r -- "WRONG $how: $op: says $claim$dir, is $(readlink /proc/$$/cwd)"; (( bad++ )) }
+  # A move that failed changed nothing, or went to /target.
+  (( ! code )) || [[ $real == $held || $real == $(_id /target) ]] || { print -r -- "MOVED $how: $op: by failing, to $(readlink /proc/$$/cwd)"; (( bad++ )) }
+  (( n++ ))
+}
+# (Or nowhere at all, the folder being gone in the middle of a line.)
+_inline() { local real=$(_id /proc/self/cwd); [[ $real == $held || $real == $(_id $PWD) || $(readlink /proc/$$/cwd) == /tmp/kiri-gone.*deleted* ]] || { print -r -- "WRONG $how: $op: in the line, is $(readlink /proc/$$/cwd)"; (( bad++ )) }; }
+add-zsh-hook precmd _check
+ZSH
+  local how change op
+  for how in intact removed renamed replaced; do
+    case $how in
+      intact) change=true ;;
+      removed) change='rm -rf $t/p/b' ;;
+      renamed) change='mv $t/p $t/q' ;;
+      replaced) change='mv $t/p/b $t/p/old; mkdir -p $t/p/b/sub' ;;
+    esac
+    for op in true 'cd ..' 'cd .' cd 'cd -' 'cd nope' 'cd ../nope' 'cd /nope' 'cd sub' 'cd ../c' 'cd ./..' 'cd ../..' 'cd -P .' 'cd -P ..' \
+      'pushd ..' 'pushd .' 'pushd nope' pushd 'pushd +1' popd .. ... ../ ./.. ../c sub /nope/x \
+      'builtin cd ..' 'builtin cd .' 'builtin cd -P .' 'builtin pushd ..' 'pwd -P' 'x=${:-.}; x=${x:A}' 'x=y; x=${x:a}' 'x=(*(N:A))' \
+      "eval 'builtin cd ..'; _inline" "eval 'builtin cd -P .'; _inline" "eval 'pwd -P'; _inline" "eval 'x=y; x=\${x:a}'; _inline" \
+      'setopt chase_links; cd ..; unsetopt chase_links' 'cd ..; _inline' 'cd ..; cd ..; cd -' '(cd ..; pwd -P)' 'f() { builtin cd -P . }; f'; do
+      # (`op`: the line's name in what goes wrong, without its quotes.)
+      printf '%s\n' "armed=0 how=$how op='${op//\'/}'; dirs -c; builtin cd -q /target; rm -rf \$t; mkdir -p \$t/p/b/sub \$t/p/c" \
+        'cd $t/p' 'cd $t/p/b' "held=\$(_id .) armed=1; $change" "$op" ''
+    done
+  done
+  # A line that zsh's own error could carry on in the target's `/`: nothing of it
+  # may land there, or anywhere but in the folder it was typed in. Each is what
+  # changed, the line, where its `touch landed` is to end up, and the folder the
+  # next prompt is in (`-`: the same one).
+  cat <<'ZSH'
+armed=0
+_land() {
+  local -a found; local at=none in=$PWD
+  found=(/target/landed(N) /target/tmp/kiri-folders/**/landed(N))
+  (( ! $#found )) || at=${found:h}
+  [[ $at == $1 && ( $2 == - || $in == $2 ) && -z $_kiri_lost ]] || { print -r -- "WRONG line $op: landed $at, then in $in"; (( bad++ )) }
+  (( n++ ))
+}
+ZSH
+  local b=/target/tmp/kiri-folders/p/b walk='eval "x=f1; echo \${x:A}"' line at after i=0
+  while IFS='^' read -r change line at after; do
+    printf '%s\n' "armed=0 op=$((++i)); builtin cd -q /target; rm -rf \$t /target/landed; mkdir -p \$t/p/b/sub" \
+      "print 'x=f1; echo \${x:A}' >$b/walk.sh; print 'builtin cd ..' >\$t/up" \
+      'cd $t/p/b' "$change" "${line//WALK/$walk}" "_land $at $after"
+  done <<CASES
+true^WALK || { touch landed }^$b^$b
+true^WALK; touch landed^$b^$b
+true^source ./walk.sh; touch landed^$b^$b
+true^{ WALK } always { touch landed }^$b^$b
+true^grep -qs source . || touch landed^$b^$b
+true^x=f1; touch landed \${x:A}^none^$b
+true^touch landed >\${\${:-f1}:a}^none^$b
+in-target rm -rf /tmp/kiri-folders/p/b^source \$t/up; touch landed^none^-
+in-target rm -rf /tmp/kiri-folders/p/b^{ builtin cd .. } always { touch landed }^none^-
+true^builtin cd -q sub; in-target rm -rf /tmp/kiri-folders/p/b; touch landed^none^-
+mv \$t/p \$t/q^WALK; touch landed^none^/target
+mv \$t/p \$t/q^WALK; in-target touch landed^none^/target
+mv \$t/p \$t/q^WALK || { touch landed }^none^/target
+mv \$t/p \$t/q^source ./walk.sh; theirs touch landed^none^/target
+mv \$t/p \$t/q^WALK; cd /tmp^none^/tmp
+CASES
+  # A folder that is gone as the shell starts.
+  for change in 'rm -rf $t/p/b' 'mv $t/p $t/q'; do
+    printf '%s\n' "armed=0; builtin cd -q /target; rm -rf \$t; mkdir -p \$t/p/b; cd \$t/p/b; $change" \
+      "zsh -ic '[[ \$PWD == /* && . -ef \$PWD ]] || print -r -- \"WRONG start: \$PWD\"; print -r -- \"start=\$PWD\"'"
+  done
+  printf '%s\n' 'armed=0; builtin cd -q /target; rm -rf $t; print -r -- "folders: $n checked, $bad wrong"'
+}
+needs kiri-toolbox t debug-shell-folders "start=/target start=/target folders: 543 checked, 0 wrong " bash -c "printf '%s\n' \"\$1\" | $KQ debug e2e-dbg-web -- sh -c 'ZDOTDIR=/etc/kiri/zsh exec zsh -i 2>&1' | grep -oE '(WRONG|MOVED).*|folders:.*|start=.*' | tr '\n' ' '" _ "$(dbg_folders)"
+# In another toolbox too, in-target starts where it is typed, and nowhere else.
+needs network t debug-toolbox-folder "/usr/share rc=126" bash -c "$KQ debug --toolbox alpine e2e-dbg-web -- sh -c 'cd /target/usr/share && in-target pwd; ln -sfn /usr/bin /target/tmp/kiri-out; cd /target/tmp/kiri-out && in-target pwd 2>/dev/null; echo rc=\$?; rm /target/tmp/kiri-out' < /dev/null 2>/dev/null | tr '\n' ' ' | sed 's/ \$//'"
 code debug-exit-code 7 bash -c "$DBG e2e-dbg -- sh -c 'exit 7' < /dev/null"
 t debug-piped-script "piped-42" bash -c "echo 'echo piped-\$((6*7))' | $DBG e2e-dbg"
 t debug-stdout-clean "[from-the-command]" bash -c "echo \"[\$($DBG e2e-dbg -- echo from-the-command < /dev/null 2>/dev/null)]\""
@@ -3714,20 +3805,39 @@ needs own-tools t debug-tools-offline "v20 3 /etc/kiri/mise.toml hostile= end" b
 # A command that isn't there offers its package, from the table made with the
 # toolbox, so with no network to look it up.
 needs network t debug-offer-which "apk bind-tools" bash -c "$KQ debug e2e-dbg-offline -- pkg which dig < /dev/null"
-# Typed at a session's prompt: LINE once it is up, ANSWER once asked.
-DBG_TYPED='o=$(mktemp); w() { for _ in $(seq 500); do grep -q "$1" "$o" && return; sleep 0.1; done; }; { w "kiri debug [^]]*. /"; printf "%s\n" "$2"; [ $# -lt 3 ] || { w "Y/n"; printf "$3"; }; w "rc=[0-9]"; printf "exit\n"; } | '"$PTY $KQ"' debug "$1" > "$o"; tr -d "\r" < "$o"; rm -f "$o"'
+# Typed at the prompt of Kiri's shell: LINE once it is up, ANSWER once asked.
+# Printed without colours, and with what moves the cursor taken out.
+DBG_TYPED='o=$(mktemp); e=$(printf "\033"); b=$(printf "\007"); w() { for _ in $(seq 500); do grep -q "$1" "$o" && return; sleep 0.1; done; }; { w "❯"; printf "%s\n" "$2"; [ $# -lt 3 ] || { w "Y/n"; printf "$3"; }; w "rc=[0-9]"; printf "exit\n"; } | NO_COLOR=1 '"$PTY $KQ"' debug "$1" > "$o"; tr -d "\r" < "$o" | sed "s/$e][^$b]*$b//g; s/$e\[[0-9;?]*[a-zA-Z]//g; s/$e[=>]//g"; rm -f "$o"'
 # shellcheck disable=SC2034 # read through `missing`
 NO_TTY_NETWORK=${NO_TTY:-$NO_NETWORK}
 # shellcheck disable=SC2034
 NO_TTY_OWN_TOOLS=${NO_TTY:-$NO_OWN_TOOLS}
-needs tty-own-tools t debug-offer-yes "Install it (Alpine package ncdu)? ncdu 1 rc=0" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' '\\n' | grep -o 'Install it (Alpine package ncdu)?\|^ncdu [0-9]\|rc=[0-9]*' | tr '\n' ' '" "$DBG_TYPED"
+needs tty-own-tools t debug-offer-yes "Install Alpine's ncdu? ncdu 1 rc=0" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' '\\n' | grep -o \"Install Alpine's ncdu?\\|^ncdu [0-9]\\|rc=[0-9]*\" | tr '\n' ' '" "$DBG_TYPED"
 needs tty-network t debug-offer-no "[Y/n] n rc=127" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'ncdu --version; echo rc=\$?' 'n\\n' | grep -o '\[Y/n\] n\|rc=[0-9]*' | tr '\n' ' '" "$DBG_TYPED"
-needs tty-network t debug-offer-unknown "bash: kiri-no-such: command not found rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'kiri-no-such; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o 'bash: kiri-no-such: command not found\|rc=127' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
-# The target's own program is pointed to, and nothing is asked.
-$D run -d --name e2e-dbg-own alpine sh -c 'printf "#!/bin/sh\n" >/usr/bin/ncdu; chmod 755 /usr/bin/ncdu; exec sleep 600' >/dev/null
-needs tty-network t debug-offer-target "the target has /usr/bin/ncdu: in-target ncdu" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'ncdu; echo rc=\$?'" "$DBG_TYPED"
+needs tty-network t debug-offer-unknown "kiri-no-such: command not found rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'kiri-no-such; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o 'kiri-no-such: command not found\|rc=127' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
+# A tool this machine can't have is refused in a line, with nothing asked.
+needs tty-network t debug-offer-unfit "kirifake: mise has kirifake for darwin only rc=127 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'echo \"kirifake mise has kirifake for darwin only\" >>/etc/kiri/mise-unready; kirifake; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o '^✗ kirifake: mise has kirifake for darwin only\|^rc=127' | sed 's/^✗ //' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
+# The target's own program runs by its name, in the folder one is in.
+$D run -d --name e2e-dbg-own -w /srv alpine sh -c 'printf "#!/bin/sh\necho of-the-target in \$(pwd)\n" >/usr/bin/ncdu; chmod 755 /usr/bin/ncdu; exec sleep 600' >/dev/null
+needs tty-network t debug-offer-target "of-the-target in /srv rc=0 asked=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-own 'ncdu; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -o '^of-the-target in /srv\|^rc=0' | tr '\n' ' ')asked=\$(echo \"\$o\" | grep -c 'Y/n')\"" "$DBG_TYPED"
 # Without a terminal at the prompt, as any shell: a command, and a piped one.
 needs network t debug-offer-no-terminal "command=127 piped=127 asked=0" bash -c "a=\$($KQ debug e2e-dbg-web -- ncdu < /dev/null 2>&1); c=\$?; b=\$(echo 'ncdu; echo piped=\$?' | $KQ debug e2e-dbg-web 2>&1); echo \"command=\$c \$(echo \"\$b\" | grep -o 'piped=[0-9]*') asked=\$(echo \"\$a\$b\" | grep -c 'Y/n')\""
+# Kiri's shell at a terminal: where it starts, what its prompt says, and in a
+# pipe none of it.
+needs tty-network t debug-shell-prompt "kiri  e2e-dbg-own  ● real  /srv" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'echo rc=\$?' | grep -m 1 -o 'kiri  e2e-dbg-own  ● real  /srv'" "$DBG_TYPED"
+needs tty-network t debug-shell-list "rw-r--r-- alpine-release" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'l /target/etc/; echo rc=\$?' | awk '/ alpine-release/ { print substr(\$1, 2), \"alpine-release\"; exit }'" "$DBG_TYPED"
+needs tty-network t debug-shell-by-name "of-the-target in /etc" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'cd /target/etc && ncdu; echo rc=\$?' | grep -o '^of-the-target in /etc'" "$DBG_TYPED"
+$D create --name e2e-dbg-copy -w /etc alpine true >/dev/null
+needs tty-network t debug-shell-copy "kiri  e2e-dbg-copy  ○ copy  /etc" bash -c "bash -c \"\$0\" _ e2e-dbg-copy 'echo rc=\$?' | grep -m 1 -o 'kiri  e2e-dbg-copy  ○ copy  /etc'" "$DBG_TYPED"
+# What was set in this shell reaches the target's own programs.
+needs tty-network t debug-shell-given "given=a,b" bash -c "bash -c \"\$0\" _ e2e-dbg-own 'export E2E_ONE=a; E2E_TWO=b in-target sh -c \"echo given=\\\$E2E_ONE,\\\$E2E_TWO\"; echo rc=\$?' | grep -o '^given=a,b'" "$DBG_TYPED"
+# One history for every session, without the lines that look like a secret.
+needs tty-own-tools t debug-shell-history "kept=1 secrets=0" bash -c "bash -c \"\$0\" _ e2e-dbg-web 'echo kiri-kept; echo rc=\$?' >/dev/null; bash -c \"\$0\" _ e2e-dbg-web 'echo token=kiri-secret; echo rc=\$?' >/dev/null; h=\$($KQ debug e2e-dbg-web -- cat /kiri-tools/history/zsh < /dev/null); echo \"kept=\$(echo \"\$h\" | grep -c kiri-kept) secrets=\$(echo \"\$h\" | grep -c kiri-secret)\"" "$DBG_TYPED"
+# At a terminal an install is one line, not apk's account of it.
+needs tty-own-tools t debug-shell-quiet-pkg "from Alpine's packages noise=0" bash -c "o=\$(bash -c \"\$0\" _ e2e-dbg-web 'pkg install ncdu; echo rc=\$?'); echo \"\$(echo \"\$o\" | grep -m 1 -o \"from Alpine's packages\") noise=\$(echo \"\$o\" | grep -c 'fetch http\|Installing ncdu')\"" "$DBG_TYPED"
+needs tty-network t debug-shell-no-color "greeted colours=0" bash -c "o=\$( (sleep 4; printf 'l /target/etc; nosuch\n'; sleep 2; printf 'exit\n') | NO_COLOR=1 $PTY $KQ debug e2e-dbg-own); e=\$(printf '\033'); [[ \$o == *'kiri debug'* ]] && printf 'greeted '; echo \"colours=\$(printf %s \"\$o\" | grep -cE \"\$e\\[([0-9;]*;)?(3[0-7]|38|4[0-7]|48|9[0-7])(;[0-9;]*)?m\")\""
+needs network t debug-shell-piped same bash -c "o=\$(mktemp) e=\$(mktemp); printf 'echo hi; echo \$0; command -v zle || echo none\n' | $KQ debug e2e-dbg-web >\$o 2>\$e && printf 'hi\nbash\nnone\n' | cmp - \$o && [ ! -s \$e ] && echo same || cat \$o \$e; rm -f \$o \$e"
+$D rm -f e2e-dbg-copy >/dev/null 2>&1
 $D rm -f e2e-dbg-offline e2e-dbg-own >/dev/null 2>&1
 [ -n "$DBG_HAD_TOOLS" ] || $D volume rm kiri-debug-tools >/dev/null 2>&1
 dbg_restore

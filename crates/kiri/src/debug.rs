@@ -63,8 +63,10 @@ const YOUNG: u64 = 60;
 const CONFIGURED: &str = "/.kiri-target-env";
 
 /// What the debug container runs, in Kiri's toolbox and any other: the command
-/// given, else bash or sh started in `/target`, with `in-target` at hand. Its
-/// PID stays behind for a pod's `END`. Nothing of the target's is sourced.
+/// given, else a shell, with `in-target` at hand: bash or sh started in
+/// `/target`, or zsh where the target works, at a terminal in a toolbox set up
+/// for it. Its PID stays behind for a pod's `END`. Nothing of the target's is
+/// sourced.
 const PRELUDE: &str = r#"{ echo $$ >/tmp/kiri-debug.pid; } 2>/dev/null
 ls "$KIRI_DEBUG_ROOT/" >/dev/null 2>&1 || echo "kiri: can't read $KIRI_DEBUG_ROOT: the host's security policy or the pod's user denies it" >&2
 [ -h /target ] || rmdir /target 2>/dev/null
@@ -75,98 +77,186 @@ mkdir -p $d 2>/dev/null
 { cat >$d/in-target <<'EOF' && chmod 755 $d/in-target; } 2>/dev/null
 #!/bin/sh
 # in-target CMD...: one of the target's own programs, in its root, with its environment.
-[ "$#" -gt 0 ] || { echo "usage: in-target CMD..." >&2; exit 2; }
+[ "$#" -gt 0 ] || { echo "usage: in-target [NAME=VALUE]... CMD..." >&2; exit 2; }
+# The program never starts anywhere but where it is typed: in a folder that is
+# gone, or one of the toolbox's own that a link of the target's led to, nothing
+# runs. A shell has no name for a folder that is gone.
+lost() {
+  echo "in-target: the folder you are in is gone, or a link led out of /target: cd there again" >&2
+  exit 126
+}
+[ -n "$PWD" ] || lost
 # Reading the environment takes `read -d`: bash's, or busybox's sh's.
 [ -n "$BASH_VERSION" ] || ! command -v bash >/dev/null 2>&1 || exec bash "$0" "$@"
-# A relative path is looked for in the folder it is typed in under /target: the
-# program itself starts in /.
-case $1 in
-  /*) ;;
-  */*)
-    case $PWD/ in
-      /target/* | "$KIRI_DEBUG_ROOT"/*)
-        here=${PWD#/target}
-        first=${here#"$KIRI_DEBUG_ROOT"}/$1
+# NAME=VALUE before the command, as `env` takes them.
+# (Every name of this script's is `_kiri_…`: what a person exports, under any
+# other, is read as they left it.)
+_kiri_pass=
+while [ "$#" -gt 1 ]; do
+  case $1 in ?*=*) ;; *) break ;; esac
+  case ${1%%=*} in *[!A-Za-z0-9_]* | [0-9]*) break ;; esac
+  eval "_kiri_set_${1%%=*}=\${1#*=}"
+  _kiri_pass="$_kiri_pass ${1%%=*}"
+  shift
+done
+# In Kiri's shell, what was set since it was ready goes too: it noted what
+# there was.
+if [ -n "${KIRI_DEBUG_BASE-}" ] && [ -r "$KIRI_DEBUG_BASE" ]; then
+  declare -A _kiri_base
+  while IFS= read -r -d '' _kiri_v; do _kiri_base[${_kiri_v%%=*}]=${_kiri_v#*=}; done <"$KIRI_DEBUG_BASE"
+  for _kiri_v in $(compgen -e); do
+    case $_kiri_v in PATH | PWD | OLDPWD | SHLVL | _ | TERM | COLUMNS | LINES | LD_* | KIRI_* | _kiri_*) continue ;; esac
+    eval "_kiri_now=\$$_kiri_v"
+    [ "${_kiri_base[$_kiri_v]+was}${_kiri_base[$_kiri_v]-}" = "was$_kiri_now" ] && continue
+    case " $_kiri_pass " in *" $_kiri_v "*) continue ;; esac
+    eval "_kiri_set_$_kiri_v=\$_kiri_now"
+    _kiri_pass="$_kiri_pass $_kiri_v"
+  done
+fi
+# The folder it is typed in, where that is under /target: a relative path is
+# looked for there, and the program starts there.
+_kiri_here=
+case $PWD/ in
+  /target/* | "$KIRI_DEBUG_ROOT"/*)
+    _kiri_here=${PWD#/target}
+    _kiri_here=${_kiri_here#"$KIRI_DEBUG_ROOT"}
+    case $1 in
+      /*) ;;
+      */*)
+        _kiri_first=$_kiri_here/$1
         shift
-        set -- "$first" "$@"
+        set -- "$_kiri_first" "$@"
         ;;
     esac
     ;;
 esac
-s=/bin/busybox.static c=/usr/sbin/capsh
-[ -x $s ] || s=
-for ld in /lib/ld-musl-*.so.1; do :; done
+# Whether the target has $1 to run (0, else 126 or 127), its links followed as
+# it would follow them: never out of its root.
+at() {
+  _kiri_rest=$1 _kiri_done= _kiri_links=0
+  while [ -n "$_kiri_rest" ]; do
+    _kiri_part=${_kiri_rest%%/*}
+    case $_kiri_rest in */*) _kiri_rest=${_kiri_rest#*/} ;; *) _kiri_rest= ;; esac
+    case $_kiri_part in '' | .) continue ;; ..) _kiri_done=${_kiri_done%/*}; continue ;; esac
+    if [ -h "$KIRI_DEBUG_ROOT$_kiri_done/$_kiri_part" ]; then
+      _kiri_links=$((_kiri_links + 1))
+      [ $_kiri_links -le 40 ] || return 127
+      _kiri_to=$(readlink "$KIRI_DEBUG_ROOT$_kiri_done/$_kiri_part")
+      case $_kiri_to in /*) _kiri_done= ;; esac
+      _kiri_rest=$_kiri_to${_kiri_rest:+/$_kiri_rest}
+    else
+      _kiri_done=$_kiri_done/$_kiri_part
+    fi
+  done
+  [ -e "$KIRI_DEBUG_ROOT$_kiri_done" ] || return 127
+  [ -f "$KIRI_DEBUG_ROOT$_kiri_done" ] && [ -x "$KIRI_DEBUG_ROOT$_kiri_done" ] || return 126
+}
+# Under /target, the folder has to be the one the target has by that name.
+if [ -n "$_kiri_here" ]; then
+  at "$_kiri_here"
+  { [ $? = 126 ] && [ -d "$KIRI_DEBUG_ROOT$_kiri_done" ] && [ . -ef "$KIRI_DEBUG_ROOT$_kiri_done" ]; } || lost
+fi
+_kiri_s=/bin/busybox.static _kiri_c=/usr/sbin/capsh
+[ -x $_kiri_s ] || _kiri_s=
+for _kiri_ld in /lib/ld-musl-*.so.1; do :; done
+# Kiri's toolbox has what drops capabilities on the way in; another only chroot.
+_kiri_own= _kiri_chroot=
+if [ -n "$_kiri_s" ] && [ -x $_kiri_c ] && [ -x "$_kiri_ld" ]; then
+  _kiri_own=1
+elif [ -z "$_kiri_s" ]; then
+  _kiri_chroot=$(command -v chroot)
+fi
 # A server that renames its process writes over its environment (nginx,
 # postgres): the container's configured one then.
-f=/proc/1/environ p=
-while IFS= read -r -d '' v; do case $v in PATH=*) p=1 ;; esac; done <$f
-[ -n "$p" ] || [ ! -r /.kiri-target-env ] || f=/.kiri-target-env
-p=
-while IFS= read -r -d '' v; do case $v in PATH=*) p=${p:-$v} ;; esac; done <$f
-if [ -n "$s" ] && [ -x $c ] && [ -x "$ld" ]; then
+_kiri_f=/proc/1/environ _kiri_p=
+while IFS= read -r -d '' _kiri_v; do case $_kiri_v in PATH=*) _kiri_p=1 ;; esac; done <$_kiri_f
+# Under `--init`, PID 1 is Kiri's init, with an environment of its own.
+IFS= read -r -d '' _kiri_v </proc/1/cmdline
+case $_kiri_v in */kiri-init) _kiri_p= ;; esac
+[ -n "$_kiri_p" ] || [ ! -r /.kiri-target-env ] || _kiri_f=/.kiri-target-env
+_kiri_p=
+while IFS= read -r -d '' _kiri_v; do case $_kiri_v in PATH=*) _kiri_p=${_kiri_p:-$_kiri_v} ;; esac; done <$_kiri_f
+case " $_kiri_pass " in *" PATH "*) _kiri_p=PATH=$_kiri_set_PATH ;; esac
+# Whether the target's sh starts, gone into the target as a program will be.
+starts() {
+  if [ -n "$_kiri_own" ]; then
+    # musl's loader, asked to preload nothing: the target's LD_PRELOAD and
+    # LD_LIBRARY_PATH are for its own program, not for capsh.
+    $_kiri_s env -i "$_kiri_ld" --preload '' --library-path /lib:/usr/lib $_kiri_c --inh= --chroot="$KIRI_DEBUG_ROOT" --drop=cap_sys_ptrace,cap_sys_chroot --shell=/bin/sh -- -c 'exit 42'
+  elif [ -n "$_kiri_s" ]; then
+    $_kiri_s env -i $_kiri_s chroot "$KIRI_DEBUG_ROOT" /bin/sh -c 'exit 42'
+  else
+    "$_kiri_chroot" "$KIRI_DEBUG_ROOT" /bin/sh -c 'exit 42'
+  fi </dev/null >/dev/null 2>&1
+  [ $? = 42 ]
+}
+_kiri_name=$1
+shift
+_kiri_prog=$_kiri_name
+if [ -n "$_kiri_own" ]; then
   # With SYS_PTRACE, which this container has, the program would reach into its
   # processes through /proc, and so its tools' volume. capsh drops it once it is
   # in the target's root, so nothing without it ever has this container's.
-  #
-  # Whether the target has $1 to run (0, else 126 or 127), its links followed as
-  # it would follow them: never out of its root.
-  at() {
-    rest=$1 done= links=0
-    while [ -n "$rest" ]; do
-      part=${rest%%/*}
-      case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
-      case $part in '' | .) continue ;; ..) done=${done%/*}; continue ;; esac
-      if [ -h "$KIRI_DEBUG_ROOT$done/$part" ]; then
-        links=$((links + 1))
-        [ $links -le 40 ] || return 127
-        to=$(readlink "$KIRI_DEBUG_ROOT$done/$part")
-        case $to in /*) done= ;; esac
-        rest=$to${rest:+/$rest}
-      else
-        done=$done/$part
-      fi
-    done
-    [ -e "$KIRI_DEBUG_ROOT$done" ] || return 127
-    [ -f "$KIRI_DEBUG_ROOT$done" ] && [ -x "$KIRI_DEBUG_ROOT$done" ] || return 126
-  }
-  name=$1 code=127
-  shift
-  case $name in
-    */*) prog=/${name#/}; at "$prog"; code=$? ;;
+  _kiri_code=127
+  case $_kiri_name in
+    */*) _kiri_prog=/${_kiri_name#/}; at "$_kiri_prog"; _kiri_code=$? ;;
     *)
-      dirs=${p:-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
-      dirs=${dirs#PATH=}:
-      while [ -n "$dirs" ] && [ $code != 0 ]; do
-        dir=${dirs%%:*} dirs=${dirs#*:}
-        prog=${dir%/}/$name
-        prog=/${prog#/}
-        at "$prog"
-        case $? in 0) code=0 ;; 126) code=126 ;; esac
+      _kiri_dirs=${_kiri_p:-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+      _kiri_dirs=${_kiri_dirs#PATH=}:
+      while [ -n "$_kiri_dirs" ] && [ $_kiri_code != 0 ]; do
+        _kiri_dir=${_kiri_dirs%%:*} _kiri_dirs=${_kiri_dirs#*:}
+        _kiri_prog=${_kiri_dir%/}/$_kiri_name
+        _kiri_prog=/${_kiri_prog#/}
+        at "$_kiri_prog"
+        case $? in 0) _kiri_code=0 ;; 126) _kiri_code=126 ;; esac
       done
       ;;
   esac
-  if [ $code != 0 ]; then
-    [ $code = 127 ] && why="not found" || why="can't be run"
-    echo "in-target: $name: $why" >&2
-    exit $code
+  if [ $_kiri_code != 0 ]; then
+    [ $_kiri_code = 127 ] && _kiri_why="not found" || _kiri_why="can't be run"
+    echo "in-target: $_kiri_name: $_kiri_why" >&2
+    exit $_kiri_code
   fi
-  # musl's loader, asked to preload nothing: the target's LD_PRELOAD and
-  # LD_LIBRARY_PATH are for its own program, not for capsh.
-  set -- "$ld" --preload '' --library-path /lib:/usr/lib $c --inh= --chroot="$KIRI_DEBUG_ROOT" --drop=cap_sys_ptrace,cap_sys_chroot --shell="$prog" -- "$@"
-else
-  # Another toolbox: the program keeps this container's rights.
-  if [ -n "$s" ]; then set -- $s chroot "$KIRI_DEBUG_ROOT" "$@"; else set -- "$(command -v chroot)" "$KIRI_DEBUG_ROOT" "$@"; fi
 fi
-while IFS= read -r -d '' v; do
+# Neither capsh nor chroot can change folder: the target's own sh does, once in
+# the target's root, if it has one that starts. The folder and the arguments are
+# its arguments, never its script.
+if [ -n "$_kiri_here" ]; then
+  if at /bin/sh && starts; then
+    set -- -c 'cd "$0" 2>/dev/null || { echo "in-target: the folder you are in could not be entered" >&2; exit 126; }; unset OLDPWD; exec "$@"' "$_kiri_here" "$_kiri_prog" "$@"
+    _kiri_prog=/bin/sh
+  elif [ "$_kiri_here" != / ] && [ -t 2 ]; then
+    echo "in-target: $_kiri_name starts in /: the target has no shell to change folder with" >&2
+  fi
+fi
+if [ -n "$_kiri_own" ]; then
+  set -- "$_kiri_ld" --preload '' --library-path /lib:/usr/lib $_kiri_c --inh= --chroot="$KIRI_DEBUG_ROOT" --drop=cap_sys_ptrace,cap_sys_chroot --shell="$_kiri_prog" -- "$@"
+elif [ -n "$_kiri_s" ]; then
+  # Another toolbox: the program keeps this container's rights.
+  set -- $_kiri_s chroot "$KIRI_DEBUG_ROOT" "$_kiri_prog" "$@"
+else
+  set -- "$_kiri_chroot" "$KIRI_DEBUG_ROOT" "$_kiri_prog" "$@"
+fi
+# What goes over the target's own comes last on env's line.
+for _kiri_v in $_kiri_pass; do
+  eval "_kiri_now=\$_kiri_set_$_kiri_v"
+  set -- "$_kiri_v=$_kiri_now" "$@"
+done
+# At a terminal, TERM is this session's, whatever the target was started with.
+_kiri_tty=
+{ [ -t 0 ] || [ -t 1 ]; } && _kiri_tty=1
+while IFS= read -r -d '' _kiri_v; do
   # Only names: `env` takes an entry like `-x=1` for an option of its own.
-  case $v in [A-Za-z_]*=*) ;; *) continue ;; esac
-  case ${v%%=*} in *[!A-Za-z0-9_]*) continue ;; esac
+  case $_kiri_v in [A-Za-z_]*=*) ;; *) continue ;; esac
+  case ${_kiri_v%%=*} in *[!A-Za-z0-9_]*) continue ;; esac
   # A chroot that isn't static would take the target's loader settings.
-  case $v in LD_*) [ -n "$s" ] || continue ;; esac
-  set -- "$v" "$@"
-done <$f
-[ -n "$p" ] || set -- PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
-exec $s env -i "$@"
+  case $_kiri_v in LD_*) [ -n "$_kiri_s" ] || continue ;; esac
+  case $_kiri_v in TERM=*) [ -z "$_kiri_tty" ] || continue ;; esac
+  set -- "$_kiri_v" "$@"
+done <$_kiri_f
+[ -n "$_kiri_p" ] || set -- PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
+[ -z "$_kiri_tty" ] || set -- "TERM=${TERM:-xterm}" "$@"
+exec $_kiri_s env -i "$@"
 EOF
 case ":$PATH:" in *":$d:"*) ;; *) PATH=$PATH:$d ;; esac
 # A target on another container's network keeps the old one when that restarts.
@@ -185,9 +275,22 @@ export PROMPT_COMMAND="PS1='$PS1'"
 # Only a shell starts there: a program can't name a working directory that is
 # in another mount namespace.
 cd /target 2>/dev/null
-# Kiri's toolbox has an rc file, for this shell alone: a command that isn't
-# there offers its package.
-[ -r /etc/kiri/bashrc ] && command -v bash >/dev/null 2>&1 && exec bash --rcfile /etc/kiri/bashrc
+# Kiri's toolbox has a shell made for a person at a terminal, and only for one:
+# what is piped in is read by bash or sh.
+if [ -t 0 ] && [ -t 1 ] && [ -r /etc/kiri/zsh/.zshrc ] && command -v zsh >/dev/null 2>&1; then
+  # It starts where the target works, as `docker exec` would, else in its root.
+  # The kernel's path of that folder has no link: one there now could lead out
+  # of the target, into this container's files.
+  w=$(readlink /proc/1/cwd 2>/dev/null)
+  case $w/ in */../*) w= ;; /*) ;; *) w= ;; esac
+  p=$w
+  while [ -n "$p" ]; do
+    [ ! -h "/target$p" ] || w=
+    p=${p%/*}
+  done
+  [ -z "$w" ] || cd "/target$w" 2>/dev/null
+  ZDOTDIR=/etc/kiri/zsh exec zsh
+fi
 command -v bash >/dev/null 2>&1 && exec bash
 exec sh"#;
 
@@ -325,6 +428,8 @@ struct Plan {
     env: Vec<String>,
     /// `State.StartedAt`, which a restart during the session changes.
     started: String,
+    /// The image's name, as the shell's greeting shows it.
+    image: String,
 }
 
 /// `security` is the `--security-opt`s of what joins or holds a container,
@@ -417,7 +522,7 @@ fn plan(info: &Value) -> Result<Plan, String> {
         "" => return Err(format!("the engine's inspect of {name} has no state")),
         other => return Err(format!("{name} is {other} and can't be debugged")),
     };
-    Ok(Plan { id, name, mode, env: strings(&info["Config"]["Env"]), started: text(&info["State"]["StartedAt"]) })
+    Ok(Plan { id, name, mode, env: strings(&info["Config"]["Env"]), started: text(&info["State"]["StartedAt"]), image: text(&info["Config"]["Image"]) })
 }
 
 fn snapshot_of(info: &Value, state: String) -> Mode {
@@ -478,11 +583,38 @@ fn now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// What a session debugs with: the toolbox's image, and for Kiri's, which
-/// keeps tools in a volume, what `--tools` asked for.
+/// What a session debugs with: the toolbox's image, whether it is Kiri's own,
+/// and where the volume of tools is mounted, what `--tools` asked for.
 struct Toolbox {
     image: String,
+    own: bool,
     tools: Option<Vec<String>>,
+}
+
+/// What Kiri's toolbox is told of a session at a terminal; what is piped in or
+/// out stays as it was. `kind` is `container`, `snapshot`, `image` or `pod`.
+/// With no `command`, Kiri's shell starts, which shows these and greets in place
+/// of `banner`.
+fn shell_env(kind: &str, image: &str, tty: bool, command: bool) -> Vec<String> {
+    let mut env = Vec::new();
+    if !tty {
+        return env;
+    }
+    if !command {
+        let mode = if matches!(kind, "snapshot" | "image") { "copy" } else { "real" };
+        // An id names nothing a person knows.
+        let image = if image.starts_with("sha256:") { String::new() } else { sanitise(image) };
+        env.extend([format!("KIRI_DEBUG_MODE={mode}"), format!("KIRI_DEBUG_KIND={kind}"), format!("KIRI_DEBUG_IMAGE={image}")]);
+        env.push("KIRI_DEBUG_GREET=1".to_owned());
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        env.push("NO_COLOR=1".to_owned());
+    }
+    // A terminal that can show nothing gets no colours either.
+    if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        env.push("TERM=dumb".to_owned());
+    }
+    env
 }
 
 /// `docker create`'s arguments for the debug container `helper` of `plan`,
@@ -501,6 +633,15 @@ fn create_args(plan: &Plan, subject: &str, network: Option<&str>, helper: &str, 
     }
     if let (Mode::Join { on: Some(_), .. }, false) = (&plan.mode, network == "none") {
         args.extend(words(["-e", "KIRI_DEBUG_SHARED=1"]));
+    }
+    if toolbox.own {
+        let kind = match plan.mode {
+            Mode::Join { paused: true, .. } => "paused",
+            Mode::Join { .. } => "container",
+            Mode::Snapshot { .. } => "snapshot",
+            Mode::Image => "image",
+        };
+        args.extend(shell_env(kind, &plan.image, tty, !cmd.is_empty()).into_iter().flat_map(|env| ["-e".to_owned(), env]));
     }
     if let Some(tools) = &toolbox.tools {
         args.extend(words(["-v", toolbox::TOOLS_MOUNT]));
@@ -1354,7 +1495,7 @@ fn debug_local(options: &Options, tty: bool) -> io::Result<i32> {
             {
                 say!("kiri: no container or image here is named {word}: pulling it as an image");
             }
-            Plan { id: image(&reference)?, name: reference, mode: Mode::Image, env: Vec::new(), started: String::new() }
+            Plan { id: image(&reference)?, image: reference.clone(), name: reference, mode: Mode::Image, env: Vec::new(), started: String::new() }
         }
     };
     let exposed = matches!(plan.mode, Mode::Join { exposed: true, .. });
@@ -1362,31 +1503,35 @@ fn debug_local(options: &Options, tty: bool) -> io::Result<i32> {
         return Err(io::Error::other(format!("{} is privileged, or has SYS_PTRACE or SYS_ADMIN: --tools would keep tools where it could change them. Run `pkg install` in the session", plan.name)));
     }
     let toolbox = match &options.toolbox {
-        Some(reference) => Toolbox { image: image(reference)?, tools: None },
+        Some(reference) => Toolbox { image: image(reference)?, own: false, tools: None },
         None => {
             let image = toolbox::ensure(options.rebuild)?;
             if exposed {
                 say!("kiri: {} is privileged, or has SYS_PTRACE or SYS_ADMIN, so it could change Kiri's volume of tools: it isn't mounted, and `pkg` installs for this session only", plan.name);
-                Toolbox { image, tools: None }
+                Toolbox { image, own: true, tools: None }
             } else {
                 toolbox::volume();
                 if !options.tools.is_empty() {
                     toolbox::install(&image, &options.tools)?;
                 }
-                Toolbox { image, tools: Some(options.tools.clone()) }
+                Toolbox { image, own: true, tools: Some(options.tools.clone()) }
             }
         }
     };
-    let discarded = "debugging a snapshot of its filesystem, with its volumes read-only; changes there are discarded";
+    // Kiri's shell greets for itself, and says what becomes of changes.
+    let greets = tty && options.cmd.is_empty() && toolbox.own;
+    let lost = if greets { "" } else { "; changes there are discarded" };
+    let discarded = format!("debugging a snapshot of its filesystem, with its volumes read-only{lost}");
     match &plan.mode {
         Mode::Join { paused: true, .. } => say!("kiri: {} is paused: its processes are frozen", plan.name),
         Mode::Join { .. } => {}
         Mode::Snapshot { state, .. } => say!("kiri: {} is {state}: {discarded}\nkiri: copying its filesystem, which takes a while for a big one", plan.name),
-        Mode::Image => say!("kiri: debugging the image {}; changes there are discarded", plan.name),
+        Mode::Image if greets => {}
+        Mode::Image => say!("kiri: debugging the image {}{lost}", plan.name),
     }
     // Twice at most: a snapshot is never replaced.
     loop {
-        if tty && options.cmd.is_empty() {
+        if tty && options.cmd.is_empty() && !toolbox.own {
             banner(true, match plan.mode {
                 Mode::Join { .. } => "changes there are the running container's own",
                 _ => "changes there are discarded when the shell ends",
@@ -1484,7 +1629,7 @@ mod tests {
     }
 
     fn image_plan() -> Plan {
-        Plan { id: format!("sha256:{ID}"), name: "nginx:alpine".into(), mode: Mode::Image, env: Vec::new(), started: String::new() }
+        Plan { id: format!("sha256:{ID}"), name: "nginx:alpine".into(), mode: Mode::Image, env: Vec::new(), started: String::new(), image: "nginx:alpine".into() }
     }
 
     fn has(args: &[String], pair: [&str; 2]) -> bool {
@@ -1493,7 +1638,25 @@ mod tests {
 
     /// Another's toolbox: no volume of tools.
     fn toolbox(image: &str) -> Toolbox {
-        Toolbox { image: image.into(), tools: None }
+        Toolbox { image: image.into(), own: false, tools: None }
+    }
+
+    #[test]
+    fn only_kiris_shell_at_a_terminal_is_told_of_its_session() {
+        let own = Toolbox { image: "img".into(), own: true, tools: None };
+        let told = |toolbox: &Toolbox, tty: bool, cmd: &[String]| {
+            let args = create_args(&image_plan(), ID, None, "h", toolbox, tty, cmd);
+            let shells = ["KIRI_DEBUG_MODE=", "KIRI_DEBUG_KIND=", "KIRI_DEBUG_IMAGE=", "KIRI_DEBUG_GREET="];
+            args.into_iter().filter(|a| shells.iter().any(|name| a.starts_with(name))).collect::<Vec<_>>()
+        };
+        assert_eq!(told(&own, true, &[]), words(&["KIRI_DEBUG_MODE=copy", "KIRI_DEBUG_KIND=image", "KIRI_DEBUG_IMAGE=nginx:alpine", "KIRI_DEBUG_GREET=1"]));
+        for (toolbox, tty, cmd) in [(&own, false, &[][..]), (&own, true, &["ls".to_owned()][..]), (&toolbox("img"), true, &[][..])] {
+            assert!(told(toolbox, tty, cmd).is_empty());
+        }
+        // An id says nothing to a person, and no name breaks out of its line.
+        let shown = |image: &str| shell_env("container", image, true, false)[2].clone();
+        assert_eq!(shown(&format!("sha256:{ID}")), "KIRI_DEBUG_IMAGE=");
+        assert_eq!(shown("a\n$(b)"), format!("KIRI_DEBUG_IMAGE={}", sanitise("a\n$(b)")));
     }
 
     #[test]
@@ -2045,6 +2208,52 @@ mod tests {
         // Neither, as in a pod: a shell's usual PATH.
         std::fs::remove_file(dir.join("configured")).unwrap();
         assert_eq!(read(&dir), ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]);
+        // At a terminal TERM is the session's, not what the target was started with.
+        std::fs::write(dir.join("environ"), "PATH=/usr/bin:/bin\0TERM=theirs\0").unwrap();
+        assert_eq!(read(&dir), ["PATH=/usr/bin:/bin", "TERM=theirs"]);
+        let piped = std::fs::read_to_string(&file).unwrap();
+        let typed = piped.replace("{ [ -t 0 ] || [ -t 1 ]; } && _kiri_tty=1", "_kiri_tty=1");
+        assert_ne!(typed, piped);
+        std::fs::write(&file, typed).unwrap();
+        let (out, _) = sh(&dir, &format!("exec sh {file} /usr/bin/env"), &[], &[("TERM", "ours")], "");
+        assert!(out.contains("TERM=ours\n") && !out.contains("theirs"), "{out}");
+        std::fs::write(&file, piped).unwrap();
+        std::fs::write(dir.join("environ"), "PATH=/usr/bin:/bin\0").unwrap();
+        // NAME=VALUE before the command, as `env` takes them, over the target's.
+        std::fs::write(dir.join("environ"), "PATH=/usr/bin:/bin\0A=theirs\0").unwrap();
+        let ran = |script: &str| {
+            let (out, err) = sh(&dir, script, &[], &[], "");
+            let mut lines: Vec<String> = out.lines().skip(1).filter(|l| !l.starts_with("PWD=")).map(str::to_owned).collect();
+            lines.sort_unstable();
+            assert!(err.is_empty(), "{err}");
+            lines
+        };
+        assert_eq!(ran(&format!("exec sh {file} A=1 'B=x  $y' /usr/bin/env")), ["A=1", "B=x  $y", "PATH=/usr/bin:/bin"]);
+        // In Kiri's shell, what was set or changed since it noted what there was,
+        // and nothing else of its own.
+        std::fs::write(dir.join("base"), "SAME=1\0CHANGED=old\0EMPTY=\0").unwrap();
+        let since =
+            format!("exec env -i PATH=\"$PATH\" KIRI_DEBUG_ROOT=/ KIRI_DEBUG_BASE={}/base SAME=1 CHANGED='new  *' EMPTY= NEW= LD_LIBRARY_PATH=/x COLUMNS=80 sh {file} /usr/bin/env", dir.display());
+        assert_eq!(ran(&since), ["A=theirs", "CHANGED=new  *", "NEW=", "PATH=/usr/bin:/bin"]);
+        // One named as a variable of the script's own arrives as it was set.
+        let theirs =
+            "pass v now base set_v s c ld f p tty here first prog name code dir dirs rest done links part to why own chroot".split(' ').map(|name| format!("{name}=their-{name}")).collect::<Vec<_>>();
+        let named = since.replace("COLUMNS=80", &theirs.join(" "));
+        let mut want: Vec<String> = ["A=theirs", "CHANGED=new  *", "NEW=", "PATH=/usr/bin:/bin"].map(str::to_owned).into_iter().chain(theirs).collect();
+        want.sort_unstable();
+        assert_eq!(ran(&named), want);
+        // And the script has no other names than `_kiri_…` to set.
+        let script = std::fs::read_to_string(&file).unwrap();
+        let ident = |name: &&str| name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        for line in script.lines().filter(|line| !line.trim_start().starts_with('#')) {
+            let words: Vec<&str> = line.split([' ', ';', '(', ')', '{', '"']).filter(|word| !word.is_empty()).collect();
+            let assigned = words.iter().filter_map(|word| word.split_once('=')).map(|(name, _)| name);
+            let looped = words.windows(2).filter(|two| two[0] == "for" || two[0] == "-A").map(|two| two[1]);
+            let read = words.windows(2).filter(|two| two[0] == "''" && words.contains(&"read")).map(|two| two[1]);
+            for name in assigned.chain(looped).chain(read).filter(ident) {
+                assert!(name.starts_with("_kiri_") || ["PATH", "TERM", "IFS"].contains(&name), "{name}: {line}");
+            }
+        }
         std::fs::write(dir.join("environ"), "PATH=/usr/bin:/bin\0").unwrap();
         // Standard input and the exit code are the command's.
         let (out, _) = sh(&dir, &format!("exec sh {file} sh -c 'cat; exit 7'; "), &[], &[], "typed\n");
@@ -2070,7 +2279,9 @@ mod tests {
         std::fs::write(dir.join("environ"), "PATH=/usr/bin\0").unwrap();
         stub_program(&dir.join("static"), "#!/bin/sh\nexec \"$@\"\n");
         stub_program(&dir.join("capsh"), "");
-        stub_program(&dir.join("ld"), "#!/bin/sh\necho \"$*\"\n");
+        // The loader: how the target's sh answers is in `probe`.
+        stub_program(&dir.join("ld"), &format!("#!/bin/sh\ncase \"$*\" in *'exit 42') . {}/probe ;; esac\necho \"$*\"\n", dir.display()));
+        std::fs::write(dir.join("probe"), "exit 42").unwrap();
         let run = |name: &str| sh(&dir, &format!("sh {file} \"$@\"; echo $?"), &[name, "a b"], &[("KIRI_DEBUG_ROOT", &root.display().to_string())], "").0;
         let want = |prog: &str| format!("--preload  --library-path /lib:/usr/lib {0}/capsh --inh= --chroot={0}/root --drop=cap_sys_ptrace,cap_sys_chroot --shell={prog} -- a b\n0\n", dir.display());
         for (name, prog) in [("app", "/usr/bin/app"), ("absolute", "/usr/bin/absolute"), ("relative", "/usr/bin/relative"), ("/usr/bin/app", "/usr/bin/app")] {
@@ -2082,6 +2293,73 @@ mod tests {
         // A relative one is the folder's it is typed in, under the target's files.
         let inside = format!("cd {}/usr && sh {file} ./bin/app 'a b'; echo $?", root.display());
         assert_eq!(sh(&dir, &inside, &[], &[("KIRI_DEBUG_ROOT", &root.display().to_string())], "").0, want("/usr/./bin/app"));
+        // The target's own sh, where it has one, goes to that folder: told it as
+        // an argument.
+        std::fs::create_dir(root.join("bin")).unwrap();
+        stub_program(&root.join("bin/sh"), "");
+        let inside = format!("cd {}/usr && sh {file} app 'a b'; echo $?", root.display());
+        let through = want("/bin/sh")
+            .replace("-- a b", r#"-- -c cd "$0" 2>/dev/null || { echo "in-target: the folder you are in could not be entered" >&2; exit 126; }; unset OLDPWD; exec "$@" /usr /usr/bin/app a b"#);
+        let at_root = [("KIRI_DEBUG_ROOT", &*root.display().to_string())];
+        assert_eq!(sh(&dir, &inside, &[], &at_root, "").0, through);
+        // One that does not start is as none: the program starts in /.
+        std::fs::write(dir.join("probe"), "exit 1").unwrap();
+        assert_eq!(sh(&dir, &inside, &[], &at_root, "").0, want("/usr/bin/app"));
+        // A folder that is gone, or one of the toolbox's that a link of the
+        // target's led to: nothing runs, anywhere.
+        std::fs::create_dir_all(root.join("gone")).unwrap();
+        std::fs::create_dir(dir.join("ours")).unwrap();
+        symlink(dir.join("ours"), root.join("out")).unwrap();
+        for folder in ["gone && rmdir ../gone", "out"] {
+            let (out, err) = sh(&dir, &format!("cd {}/{folder} && sh {file} app; echo $?", root.display()), &[], &at_root, "");
+            assert_eq!(out, "126\n", "{folder}");
+            assert!(err.contains("in-target: the folder you are in is gone"), "{folder}: {err}");
+        }
+        // In another toolbox, with only chroot: the same.
+        std::fs::remove_file(dir.join("capsh")).unwrap();
+        stub_program(&dir.join("static"), &format!("#!/bin/sh\n[ $1 != env ] || exec \"$@\"\ncase \"$*\" in *'exit 42') . {}/probe ;; esac\necho \"$*\"\n", dir.display()));
+        std::fs::write(dir.join("probe"), "exit 42").unwrap();
+        let chroot = |rest: &str| format!("chroot {}/root {rest} a b\n0\n", dir.display());
+        let through = chroot(r#"/bin/sh -c cd "$0" 2>/dev/null || { echo "in-target: the folder you are in could not be entered" >&2; exit 126; }; unset OLDPWD; exec "$@" /usr app"#);
+        assert_eq!(sh(&dir, &inside, &[], &at_root, "").0, through);
+        std::fs::write(dir.join("probe"), "exit 1").unwrap();
+        assert_eq!(sh(&dir, &inside, &[], &at_root, "").0, chroot("app"));
+        for folder in ["gone && rmdir ../gone", "out"] {
+            std::fs::create_dir_all(root.join("gone")).unwrap();
+            let (out, _) = sh(&dir, &format!("cd {}/{folder} && sh {file} app; echo $?", root.display()), &[], &at_root, "");
+            assert_eq!(out, "126\n", "{folder}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiris_shell_starts_at_a_terminal_where_the_target_works() {
+        use std::os::unix::fs::symlink;
+        let dir = std::fs::canonicalize(scripts_folder()).unwrap();
+        let at = dir.display();
+        let script = PRELUDE.replace("[ -t 0 ] && [ -t 1 ] &&", "true &&").replace("/etc/kiri/zsh", &format!("{at}/zsh")).replace("/proc/1/cwd", &format!("{at}/cwd"));
+        assert!(script.contains("true &&") && script.contains(&format!("{at}/cwd")));
+        std::fs::create_dir_all(dir.join("zsh")).unwrap();
+        std::fs::write(dir.join("zsh/.zshrc"), "").unwrap();
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        stub_program(&dir.join("bin/zsh"), "#!/bin/sh\necho \"zsh $ZDOTDIR $(pwd -P)\"\n");
+        std::fs::create_dir_all(dir.join("app/src")).unwrap();
+        symlink("app", dir.join("link")).unwrap();
+        let path = format!("{at}/bin:{}", std::env::var("PATH").unwrap());
+        let started = |works_in: &str| {
+            let _ = std::fs::remove_file(dir.join("cwd"));
+            symlink(works_in, dir.join("cwd")).unwrap();
+            sh(&dir, &script, &[], &[("PATH", &path)], "").0
+        };
+        let zsh = |folder: &str| format!("zsh {at}/zsh {folder}\n");
+        assert_eq!(started(&format!("{at}/app/src")), zsh(&format!("{at}/app/src")));
+        // A link on the way, a way back up, a deleted folder: its root.
+        for elsewhere in [format!("{at}/link/src"), format!("{at}/app/../app"), format!("{at}/app/src (deleted)"), "app".to_owned()] {
+            assert_eq!(started(&elsewhere), zsh("/"), "{elsewhere}");
+        }
+        // A command is run as before, with no shell of anyone's.
+        assert_eq!(sh(&dir, &script, &["echo", "on"], &[("PATH", &path)], "").0, "on\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

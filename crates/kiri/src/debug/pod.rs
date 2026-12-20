@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     FAILED, INT, LOADING, Lock, NODE, Options, PRELUDE, banner, bounded, docker, exit_code, finish, forget_int, image_id, lock_path, locked, output, pending, random_name, record, recorded,
-    run_bounded, sanitise, spawn, supervise, text, told_to_end, toolbox, turn,
+    run_bounded, sanitise, shell_env, spawn, supervise, text, told_to_end, toolbox, turn,
 };
 
 /// How often a pod is read while its debug container starts.
@@ -86,8 +86,9 @@ fn pick_container(pod: &Value, wanted: Option<&str>) -> Result<String, String> {
 
 /// `docker exec`'s arguments adding the ephemeral container `helper`, which
 /// only waits (`HOLDER`): `kubectl debug` without attaching. `loaded` is for a
-/// toolbox put in the node, which is never pulled.
-fn kubectl_debug_args(namespace: &str, pod: &str, container: &str, id: &str, helper: &str, image: &str, loaded: bool) -> Vec<String> {
+/// toolbox put in the node, which is never pulled, with what it is told of the
+/// session.
+fn kubectl_debug_args(namespace: &str, pod: &str, container: &str, id: &str, helper: &str, image: &str, loaded: Option<&[String]>) -> Vec<String> {
     let target = sanitise(&format!("{pod}/{container}"));
     let mut args: Vec<String> = [
         "exec",
@@ -113,7 +114,8 @@ fn kubectl_debug_args(namespace: &str, pod: &str, container: &str, id: &str, hel
     ]
     .map(str::to_owned)
     .to_vec();
-    if loaded {
+    if let Some(shell) = loaded {
+        args.extend(shell.iter().map(|env| format!("--env={env}")));
         args.push("--image-pull-policy=Never".to_owned());
     }
     args.push("--".to_owned());
@@ -130,6 +132,12 @@ fn container_id(pod: &Value, container: &str) -> String {
         .find(|s| s["name"] == container)
         .and_then(|s| s["containerID"].as_str());
     sanitise(id.unwrap_or_default().rsplit("//").next().unwrap_or_default())
+}
+
+/// The image of `container` in `pod`, as its spec names it.
+fn image_of(pod: &Value, container: &str) -> String {
+    let all = ["containers", "initContainers"].iter().flat_map(|f| pod["spec"][f].as_array().into_iter().flatten());
+    all.into_iter().find(|c| c["name"] == container).map(|c| text(&c["image"])).unwrap_or_default()
 }
 
 /// The name the node has `toolbox` under, its own for each build of it.
@@ -404,16 +412,18 @@ pub(super) fn debug(namespace: &str, pod: &str, wanted: Option<&str>, options: &
             crate::flavor::CONTEXT.get()
         );
     }
+    let cmd = &options.cmd;
+    // `loaded`: Kiri's own toolbox, with its shell.
+    let shell = if loaded { shell_env("pod", &image_of(&read, &container), tty, !cmd.is_empty()) } else { Vec::new() };
     // Not ended by a signal: whether the pod got it has to be known.
-    bounded(&kubectl_debug_args(namespace, pod, &container, &container_id(&read, &container), &helper, &image, loaded))?;
+    bounded(&kubectl_debug_args(namespace, pod, &container, &container_id(&read, &container), &helper, &image, loaded.then_some(shell.as_slice())))?;
     let up = await_holder(namespace, pod, &helper);
     if let Some(signal) = pending() {
         end_in_pod(namespace, pod, &helper);
         return Ok(128 + signal);
     }
     up?;
-    let cmd = &options.cmd;
-    if tty && cmd.is_empty() {
+    if tty && cmd.is_empty() && !loaded {
         banner(runs_as_root(&read), "changes there are the running container's own");
     }
     let mut child = spawn(&mut docker(&kubectl_exec_args(namespace, pod, &helper, tty, cmd))?)?;
@@ -587,12 +597,15 @@ mod tests {
 
     #[test]
     fn kubernetes_reads_the_holder_back_as_it_is_written() {
+        let shell = ["KIRI_DEBUG_MODE=real".to_owned()];
         let args = |loaded| kubectl_debug_args("shop", "web", "nginx", "abc123", "kiri-debug-1", "img", loaded);
-        let made = args(false);
+        let made = args(None);
         let dash = made.iter().position(|a| a == "--").unwrap();
         assert_eq!(made[dash + 1..], words(&["/bin/sh", "-c", &HOLDER.replace('$', "$$"), "kiri-debug-hold"]));
         // Kiri's toolbox is in the node: never asked of a registry.
-        assert!(args(true)[..dash + 1].contains(&"--image-pull-policy=Never".to_owned()));
+        let ours = args(Some(&shell[..]));
+        assert!(ours.contains(&"--image-pull-policy=Never".to_owned()) && ours.contains(&"--env=KIRI_DEBUG_MODE=real".to_owned()), "{ours:?}");
+        assert!(!made.contains(&"--image-pull-policy=Never".to_owned()), "{made:?}");
     }
 
     #[test]

@@ -186,13 +186,49 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   container, ready in ~20 s, as the `kiri` kubectl context
 - **Debugging**: `kiri debug CONTAINER|IMAGE [-- CMD...]` — a shell with tools
   beside a container or in an image, also one with no shell of its own
-  (distroless, scratch). The shell runs as root in a second container, starts
-  in `/target` (the target's root filesystem; a command after `--` starts in the
-  toolbox's own folder), and is removed when the session ends.
-  `in-target CMD...` runs one of the target's own programs, in its root and
-  with its environment, without `SYS_PTRACE` and `SYS_CHROOT`. `in-target ./x`
-  finds `x` in the folder you are in under `/target`; the program itself starts
-  in `/`.
+  (distroless, scratch). The shell runs as root in a second container, sees the
+  target's root filesystem at `/target`, and is removed when the session ends.
+  A command after `--` starts in the toolbox's own folder.
+  `in-target [NAME=VALUE]... CMD...` runs one of the target's own programs, in
+  its root and with its environment (and what `NAME=VALUE` adds), without
+  `SYS_PTRACE` and `SYS_CHROOT`. From a folder under `/target` it starts in
+  that folder, so `in-target node app.js` works in `/target/app`; this goes
+  through the target's `/bin/sh` (which its `LD_PRELOAD`, if any, loads into
+  too), and without one that starts, the program starts in `/`, which a
+  terminal is told. In a folder that is gone, or that a link led out of
+  `/target`, nothing runs (exit 126). At a terminal its `TERM` is the session's.
+  - At a terminal, the shell of Kiri's toolbox is zsh. It greets with what you
+    are in, starts where the target works, and its prompt says whether changes
+    are `● real` (the running container's own) or on a `○ copy`, with the folder
+    as the target sees it and a failed command's code. It has suggestions from
+    the history, colours on the line, a completion menu, and `l`, `ll`, `la`,
+    `..`, `...` and `target etc/nginx`. A program only the target has runs by
+    its name (`psql` is `in-target psql`), when the session is root, and gets
+    the variables set in that shell (`PGPASSWORD=… psql`, `export …`). `cd`
+    follows the target's absolute links inside the target, and the prompt says
+    `toolbox:` for a folder that is the toolbox's own (`gone:` for one that was
+    removed or renamed under the shell, which goes to `/target` should it be
+    unable to stay). The
+    colours are your terminal's; `NO_COLOR` and `TERM=dumb` turn them off.
+    Nothing of the target's is read as configuration, and completion covers the
+    toolbox's own programs only. A pipe or a script is read by bash, as before,
+    and `kiri debug web -- bash` gives a plain bash.
+  - zsh can't ask the system the name of a folder under `/target`, and some of
+    what it does to find it (`:a`, `:A` or `:P` of a relative path, so a
+    script's `${0:A:h}`; `builtin pwd -P`) leaves it in the target's `/`, with
+    `Failed to get current directory`. The shell checks the folder before each
+    command and goes back. When it can't, the folder being gone, the rest of
+    the line runs in an empty folder, where it finds nothing, and the next
+    prompt is in `/target`. Not caught, and there `CMD` runs in the target's
+    `/`: `|| CMD` after a `source`, an `eval`, a function that runs one, or a
+    `(( … ))`, when one of those modifiers failed in it (`|| { CMD }` is
+    checked); and, in a zsh script run as its own program, whatever follows.
+  - The history is one for all sessions, in the tools' volume. A line that
+    starts with a space, or matches a pattern for secrets (password, token,
+    API key, a password in a URL or after `-p` or `-u`...), is not written: a
+    filter, not a promise. `kiri debug web -- rm /kiri-tools/history/zsh` clears
+    it. A pod and a privileged target have no volume, so theirs ends with the
+    session.
   - A name is a container's first, else a local image's, else it is pulled as
     an image; `container://NAME` and `image://REF` say which. Another
     architecture's image opens too; its own programs need emulation to run.
@@ -217,9 +253,9 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
 
   The toolbox is Kiri's own, made on the engine the first time from Alpine's
   release (checked against a pinned SHA-256) and Alpine's signed packages:
-  bash, curl, strace, tcpdump, dig, less, jq, ps, ss, lsof, htop, nano, vi,
-  file, socat and mise (about 33 MB to download from dl-cdn.alpinelinux.org,
-  84 MB stored as `kiri.invalid/debug-toolbox`). After that it works
+  zsh, bash, curl, strace, tcpdump, dig, less, jq, ps, ss, lsof, htop, nano, vi,
+  file, socat and mise (about 36 MB to download from dl-cdn.alpinelinux.org,
+  94 MB stored as `kiri.invalid/debug-toolbox`). After that it works
   offline; `--rebuild` makes it anew, with Alpine's latest fixes.
   - `pkg install NAME[@VERSION]` adds a tool in the session, from
     [mise](https://mise.jdx.dev) where it has a build that runs on Alpine,
@@ -234,17 +270,20 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
     package.
   - A command that isn't there offers its package, then runs as typed:
     ```
-    $ ncdu /target
-    kiri: ncdu is not installed. Install it (Alpine package ncdu)? [Y/n]
+    ❯ ncdu /target
+    ? ncdu is not installed. Install Alpine's ncdu? [Y/n]
     ```
     It asks only at the session shell's prompt: a script, a pipe or a command
-    after `--` just fails. A command the target has is pointed to instead
-    (`in-target`). Looking it up needs no network; installing does, unless
-    the volume has the package already. `unset -f command_not_found_handle`
-    turns it off for the session, `touch /kiri-tools/no-offer` for good.
+    after `--` just fails. Looking it up needs no network; installing does,
+    unless the volume has the package already. What mise has no build for on
+    this machine is said in one line. A download of mise's that did not start
+    is not offered again by that mise; `pkg install NAME` typed by hand tries
+    once more. `unfunction command_not_found_handler` turns the offer off for
+    the session, `touch /kiri-tools/no-offer` for good.
   - What mise installs is kept for later sessions, in the volume
     `kiri-debug-tools`; Alpine's packages last one session.
-    `kiri volume rm kiri-debug-tools` resets it. Its `bin` comes last in
+    `kiri volume rm kiri-debug-tools` resets it. `pkg list` and `remove` know
+    this session's packages of Alpine's and what mise keeps. Its `bin` comes last in
     `PATH`, so a tool there never replaces one of the toolbox's own.
   - `--tools NAME[@VERSION]` (once per tool) installs before the session, on
     the default network, so it also serves a target with none.
@@ -260,8 +299,9 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   reach into the session or the tools volume, but they share your terminal: on
   a Linux kernel that still allows `TIOCSTI` (before 6.2, or with
   `dev.tty.legacy_tiocsti=1`; Kiri's own VM has it off) they can type into the
-  session's shell. A link under `/target` resolves in the toolbox, so think
-  before writing through one.
+  session's shell. A link under `/target` resolves in the toolbox (only `cd`
+  and the prompt look where the target would), so think before writing through
+  one.
 
   What a killed session leaves is removed by a later one: only what Kiri noted
   as its own (in `~/.kiri/debug-made`), so what you make from its toolbox

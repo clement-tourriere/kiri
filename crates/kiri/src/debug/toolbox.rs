@@ -20,8 +20,10 @@ const VOLUME: &str = "kiri-debug-tools";
 pub(super) const TOOLS_MOUNT: &str = "kiri-debug-tools:/kiri-tools";
 const PKG: &str = include_str!("pkg.sh");
 const MISE_CONFIG: &str = include_str!("toolbox-mise.toml");
-/// The session's shell's: a command that isn't there offers its package.
-const BASHRC: &str = include_str!("bashrc");
+/// The session's shell at a terminal: prompt, colours, keys, the offer.
+const ZSHRC: &str = include_str!("zshrc");
+/// mise's tools that `pkg` must not offer on the machine, read at the build.
+const UNREADY: &str = include_str!("mise-unready.awk");
 /// The toolbox's environment. The mise lines keep it from reading anything of
 /// the folder it is run from, which in a session is the target's.
 const ENVIRONMENT: &[&str] = &[
@@ -51,10 +53,24 @@ sort -u >/etc/kiri/commands || exit
 rm -rf /var/cache/apk/* &&
 # In the image, for a pod's user that may not make it.
 ln -sn /proc/1/root /target"#;
+/// Run after `BUILD`: mise's tools that are not for this machine, none if its
+/// registry can't be read, and what the session's zsh loads, made ready.
+const SHELL: &str = r#"arch=$(apk --print-arch)
+case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+MISE_GLOBAL_CONFIG_FILE=/etc/kiri/mise.toml mise registry >/tmp/registry &&
+  strings /usr/bin/mise | awk -v arch="$arch" -f /etc/kiri/mise-unready.awk /tmp/registry - >/etc/kiri/mise-unready ||
+  echo "kiri: no table of what mise can't give here" >&2
+rm -f /tmp/registry /etc/kiri/mise-unready.awk
+# nano colours nothing until it is told of the syntaxes.
+echo 'include "/usr/share/nano/*.nanorc"' >>/etc/nanorc
+# Completions for what the toolbox itself has and no other.
+ls /bin /sbin /usr/bin /usr/sbin /usr/local/bin | sort -u >/etc/kiri/zsh/own &&
+zsh -dfc 'autoload -Uz compinit && compinit -d /etc/kiri/zsh/zcompdump && zcompile /etc/kiri/zsh/zcompdump && zcompile /etc/kiri/zsh/.zshrc &&
+  for f in /usr/share/zsh/plugins/zsh-{autosuggestions/zsh-autosuggestions,syntax-highlighting/zsh-syntax-highlighting}.zsh; do zcompile $f || exit; done'"#;
 
 /// The Alpine release and what is made of it: a change to either is a new tag.
 fn tag() -> String {
-    let recipe = Sha256::digest([BUILD, DEBUG_PACKAGES, PKG, MISE_CONFIG, BASHRC, &ENVIRONMENT.join("\n")].join("\n"));
+    let recipe = Sha256::digest([BUILD, SHELL, DEBUG_PACKAGES, PKG, MISE_CONFIG, ZSHRC, UNREADY, &ENVIRONMENT.join("\n")].join("\n"));
     let recipe: String = recipe.iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{DEBUG_ALPINE}-{recipe}")
 }
@@ -91,7 +107,7 @@ pub(super) fn ensure(anew: bool) -> io::Result<String> {
     let engine = output(&["version", "--format", "{{.Server.Arch}}"])?;
     let (arch, layer) = arch_of(String::from_utf8_lossy(&engine).trim()).map_err(io::Error::other)?;
     let why = if anew { "as asked" } else { "the first time only" };
-    say!("kiri: building the debug toolbox from Alpine {DEBUG_ALPINE}, {why} (about 33 MB to download, 84 MB stored)");
+    say!("kiri: building the debug toolbox from Alpine {DEBUG_ALPINE}, {why} (about 36 MB to download, 94 MB stored)");
     let url = alpine_minirootfs_url(DEBUG_ALPINE, arch);
     // What the build leaves untagged is nobody's once its turn is over.
     let locked = format!("LABEL {LOCKED}={BUILDING}");
@@ -110,9 +126,10 @@ pub(super) fn ensure(anew: bool) -> io::Result<String> {
     let (name, label) = (random_name(), format!("{LABEL}=build"));
     // Another session's sweep must not take it between apk and the commit.
     let _lock = Lock::new(&name);
+    let build = format!("{BUILD} || exit\n{SHELL}");
     let create = |base: &Made| {
         let age = format!("{MADE}={}", now());
-        let mut args = vec!["create", "--name", &name, "--label", &label, "--label", &age, base.id(), "/bin/sh", "-c", BUILD, "kiri-debug-toolbox"];
+        let mut args = vec!["create", "--name", &name, "--label", &label, "--label", &age, base.id(), "/bin/sh", "-c", &build, "kiri-debug-toolbox"];
         args.extend(DEBUG_PACKAGES.split_whitespace());
         make(&args).map(Made::Container)
     };
@@ -129,7 +146,14 @@ pub(super) fn ensure(anew: bool) -> io::Result<String> {
         }
     };
     check_signals()?;
-    let files = [("usr/local/bin/pkg", 0o755, Some(PKG.as_bytes())), ("etc/kiri/", 0o755, None), ("etc/kiri/mise.toml", 0o644, Some(MISE_CONFIG.as_bytes())), ("etc/kiri/bashrc", 0o644, Some(BASHRC.as_bytes()))];
+    let files = [
+        ("usr/local/bin/pkg", 0o755, Some(PKG.as_bytes())),
+        ("etc/kiri/", 0o755, None),
+        ("etc/kiri/mise.toml", 0o644, Some(MISE_CONFIG.as_bytes())),
+        ("etc/kiri/mise-unready.awk", 0o644, Some(UNREADY.as_bytes())),
+        ("etc/kiri/zsh/", 0o755, None),
+        ("etc/kiri/zsh/.zshrc", 0o644, Some(ZSHRC.as_bytes())),
+    ];
     put(builder.id(), archive(&files)?)?;
     if !run_shown(builder.id())? {
         return Err(io::Error::other(
@@ -298,11 +322,13 @@ mod tests {
         stub(
             &dir,
             "mise",
-            r#"case $3 in ripgrep | bottom | yq) echo "aqua:x/$3" ;; python | node | ruby | java) echo "core:$3" ;; tokei) echo aqua:XAMPPRocky/tokei ;; yarn) echo aqua:yarnpkg/berry ;; tmux) ;; *) exit 1 ;; esac"#,
+            r#"[ "$1" != --version ] || { echo 2025.1.1 linux; exit; }
+case $3 in ripgrep | bottom | yq) echo "aqua:x/$3" ;; python | node | ruby | java) echo "core:$3" ;; tokei) echo aqua:XAMPPRocky/tokei ;; yarn) echo aqua:yarnpkg/berry ;; tmux) ;; *) exit 1 ;; esac"#,
         );
         let table = "awk gawk\ndig bind-tools\nmail mailutils\nmail s-nail\nncdu ncdu\nncdu ncdu2\npostgres postgresql17\npostgres postgresql18\npsql postgresql18-client\nrg ripgrep\nsqlite3 sqlite\ntmux tmux\nruby ruby\ntokei tokei\nyarn yarn\njava java-common\n";
         std::fs::write(dir.join("commands"), table).unwrap();
         let pkg = PKG.replace("tools=/kiri-tools", &format!("tools={at}/tools")).replace("table=/etc/kiri/commands", &format!("table={at}/commands"));
+        let pkg = pkg.replace("unready=/etc/kiri/mise-unready", &format!("unready={at}/unready"));
         std::fs::write(dir.join("pkg"), pkg).unwrap();
         let which = |name: &str| bash(&dir, &format!("bash '{at}/pkg' which \"$1\""), &[name]);
         for (name, want) in [
@@ -329,6 +355,94 @@ mod tests {
             assert_eq!(which(name), (1, String::new()), "{name:?}");
         }
         assert!(!dir.join("tools").exists(), "a lookup writes nothing");
+        // What mise has no download for here is Alpine's, else refused with why.
+        std::fs::write(dir.join("unready"), "ripgrep mise has ripgrep for darwin only\nyq mise's yq is built for glibc\n").unwrap();
+        assert_eq!(which("rg"), (0, "apk ripgrep\n".to_owned()));
+        assert_eq!(which("yq"), (0, "no mise's yq is built for glibc\n".to_owned()));
+        // A download that did not run isn't offered again by the same mise.
+        std::fs::create_dir(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools/did-not-run"), "2025.1.1 bottom\n").unwrap();
+        assert_eq!(which("btm"), (0, "no mise's bottom did not run here\n".to_owned()));
+        std::fs::write(dir.join("tools/did-not-run"), "2024.1.1 bottom\n").unwrap();
+        assert_eq!(which("btm"), (0, "mise bottom\n".to_owned()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pkg_keeps_a_record_until_the_tool_is_gone_and_alpines_to_its_session() {
+        let dir = super::super::tests::scripts_folder();
+        let at = dir.display().to_string();
+        stub(&dir, "mise", r#"case $1 in uninstall) echo no such luck; exit 1 ;; *) exit 1 ;; esac"#);
+        stub(&dir, "apk", r#"case $1$2 in list*) echo "$3-1.0-r0 x86_64" ;; esac"#);
+        std::fs::write(dir.join("commands"), "ncdu ncdu\n").unwrap();
+        let pkg = |session: &str| {
+            let script = PKG
+                .replace("tools=/kiri-tools", &format!("tools={at}/tools"))
+                .replace("table=/etc/kiri/commands", &format!("table={at}/commands"))
+                .replace("ours=/var/lib/kiri-pkg", &format!("ours={at}/{session}"));
+            std::fs::write(dir.join(session.to_owned() + ".pkg"), script).unwrap();
+        };
+        pkg("a");
+        pkg("b");
+        let run = |session: &str, args: &[&str]| bash(&dir, &format!("bash '{at}/{session}.pkg' \"$@\""), args);
+        assert_eq!(run("a", &["install", "ncdu"]).0, 0);
+        assert!(run("a", &["list"]).1.contains("ncdu-") || run("a", &["list"]).1.contains("ncdu "));
+        // Another session has no part in it: not listed, not removed.
+        assert_eq!(run("b", &["list"]), (0, String::new()));
+        let (code, out) = run("b", &["remove", "ncdu"]);
+        assert!(code == 1 && out.contains("pkg did not install ncdu"), "{out}");
+        assert!(run("a", &["list"]).1.starts_with("ncdu"));
+        assert_eq!(run("a", &["remove", "ncdu"]).0, 0);
+        assert_eq!(run("a", &["list"]), (0, String::new()));
+        // A removal that fails keeps the record, to be tried again.
+        std::fs::write(dir.join("tools/state/rg"), "mise ripgrep 1.0\n").unwrap();
+        let (code, out) = run("a", &["remove", "rg"]);
+        assert!(code == 1 && out.contains("rg was not removed") && !out.contains("removed rg\n"), "{out}");
+        assert!(run("a", &["list"]).1.starts_with("rg "));
+        // No option reaches apk as a name.
+        let (code, out) = run("a", &["install", "--allow-untrusted"]);
+        assert!(code == 1 && out.contains("is no tool's name"), "{out}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tools_mise_cannot_give_are_listed_by_machine() {
+        let dir = super::super::tests::scripts_folder();
+        let package = |name: &str, kind: &str, rest: &str| format!("  - type: {kind}\n    repo_owner: o\n    repo_name: {name}\n{rest}");
+        let on_linux = |libc: &str| format!("    replacements:\n      linux: unknown-linux-{libc}\n");
+        let overridden = |first: &str, then: &str| {
+            format!(
+                "    version_constraint: \"false\"\n    version_overrides:\n      - version_constraint: semver(\"<= 1\")\n        replacements:\n          linux: unknown-linux-{first}\n      - version_constraint: \"true\"\n        replacements:\n          linux: unknown-linux-{then}\n"
+            )
+        };
+        let arm = format!("{}    overrides:\n      - goos: linux\n        goarch: arm64\n        replacements:\n          linux: unknown-linux-gnu\n", on_linux("musl"));
+        // As `strings` gives them: packages between what is no YAML.
+        let carried = [
+            "junk\npackages:\n".to_owned(),
+            package("static", "github_release", &on_linux("musl")),
+            package("dynamic", "github_release", &on_linux("gnu")),
+            package("intel", "github_release", "    supported_envs:\n      - darwin\n      - linux/amd64\n"),
+            package("source", "cargo", ""),
+            package("since", "github_release", &overridden("gnu", "musl")),
+            package("lately", "github_release", &overridden("musl", "gnu")),
+            package("armed", "github_release", &arm),
+            "\u{1}\u{2} more junk\n".to_owned(),
+        ]
+        .concat();
+        let registry: String = ["static", "dynamic", "intel", "source", "since", "lately", "armed"].map(|n| format!("{n}  aqua:o/{n}\n")).concat();
+        std::fs::write(dir.join("registry"), registry).unwrap();
+        std::fs::write(dir.join("carried"), carried).unwrap();
+        std::fs::write(dir.join("unready.awk"), UNREADY).unwrap();
+        let listed = |arch: &str| bash(&dir, &format!("awk -v arch={arch} -f '{0}/unready.awk' '{0}/registry' - <'{0}/carried'", dir.display()), &[]);
+        let dynamic = "dynamic mise's dynamic is built for glibc\n";
+        let source = "source mise would build source from source\n";
+        let lately = "lately mise's lately is built for glibc\n";
+        assert_eq!(listed("amd64"), (0, format!("{dynamic}{source}{lately}")));
+        let intel = "intel mise has intel for darwin, linux/amd64 only\n";
+        let armed = "armed mise's armed is built for glibc\n";
+        assert_eq!(listed("arm64"), (0, format!("{dynamic}{intel}{source}{lately}{armed}")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

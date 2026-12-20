@@ -254,7 +254,7 @@ pub fn win_arm64_buildx_url(v: &str) -> String {
 /// one scripts/kiri-linux.sh pins) and these packages of its branch, which apk
 /// checks against the keys in the release.
 pub const DEBUG_ALPINE: &str = "3.24.3";
-pub const DEBUG_PACKAGES: &str = "bash curl strace tcpdump bind-tools less jq procps-ng iproute2-ss lsof htop nano file socat ca-certificates busybox-static libcap-utils mise libstdc++";
+pub const DEBUG_PACKAGES: &str = "bash curl strace tcpdump bind-tools less jq procps-ng iproute2-ss lsof htop nano file socat ca-certificates busybox-static libcap-utils mise libstdc++ zsh zsh-autosuggestions zsh-syntax-highlighting coreutils grep iproute2-minimal nano-syntax";
 
 /// Per engine architecture: Docker's name for it, Alpine's, and the SHA-256 of
 /// the gunzipped minirootfs, which is the id of the layer the engine imports.
