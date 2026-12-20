@@ -184,6 +184,37 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   either keep the window hidden or free its page's memory until opened again
 - **Kubernetes**: `kiri k8s start` — a single-node k3s cluster in one
   container, ready in ~20 s, as the `kiri` kubectl context
+- **Debugging**: `kiri debug CONTAINER|IMAGE [-- CMD...]` opens a shell with
+  tools even if the target has no shell. A name picks a container first, then
+  a local image, then an image to pull. Use `container://NAME` or `image://REF`
+  to choose. A command after `--` runs in the toolbox.
+  - For a running or paused container the toolbox joins its processes and
+    network. Writes under `/target` change the container. A container sharing
+    the host's or another container's PID namespace is refused.
+  - A stopped container stays stopped. You get a copy with no network and
+    read-only volumes (all omitted if one can't mount). An image opens on a
+    copy without running its entrypoint. Changes to either copy are discarded.
+  - The toolbox runs as root. `in-target CMD` runs the target's own program
+    with its environment. At the zsh prompt you can also type its name.
+    Take care with links under `/target` that resolve in the toolbox. If zsh
+    loses the current folder during `source x || cmd`, `cmd` can run in the
+    target's root.
+  - Kiri builds its toolbox on first use from Alpine (about 36 MB to download,
+    94 MB stored). It works offline afterwards. `--rebuild` refreshes it.
+    `--toolbox REF` uses another image with `/bin/sh`. Its `in-target` keeps
+    the session's rights. Stopped containers and images still need Kiri's
+    toolbox for its static busybox.
+  - `pkg install NAME[@VERSION]` uses mise or Alpine packages. The prompt
+    offers to install missing commands. `--tools NAME` installs before joining
+    the target, even one without a network. Repeat it for more tools.
+  - The `kiri-debug-tools` volume keeps tools and shell history across sessions.
+    Alpine packages come back from cache on first use. `pkg list` shows tools,
+    `pkg remove NAME` removes one and `kiri volume rm kiri-debug-tools` clears
+    everything. Privileged targets and those given `SYS_PTRACE`, `SYS_ADMIN`
+    or `ALL` get no volume or `--tools`. Their installs last one session.
+  - The helper containers and snapshots go away on exit. A later run cleans
+    up after a killed session. Kiri returns the command's exit code or 125
+    for its own errors.
 - **Linux machines**: `kiri machine create dev --distro ubuntu` and
   `kiri machine shell dev` — your user, sudo, and `/Users` at the same path;
   with `--image`, an image user that already has your uid and a home of its

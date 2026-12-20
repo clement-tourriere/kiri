@@ -70,7 +70,11 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         }
         c
     } else {
-        let docker = docker.ok_or_else(|| io::Error::other("no docker CLI found; open Kiri once to set it up"))?;
+        let docker = docker.ok_or_else(|| io::Error::other(if cfg!(target_os = "macos") {
+            "no docker CLI found; open Kiri once to set it up"
+        } else {
+            "no docker CLI found; install the full kiri package, which includes it"
+        }))?;
         let mut c = std::process::Command::new(docker);
         c.args(args);
         c
@@ -125,15 +129,21 @@ pub fn run(args: &[String]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result<()> {
-    use std::io::Write as _;
-    crate::setup_win::heal_quietly();
+pub fn command(args: &[String]) -> io::Result<std::process::Command> {
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("docker.exe"))).filter(|d| d.is_file());
     let mut cmd = std::process::Command::new(beside.unwrap_or_else(|| "docker.exe".into()));
     cmd.args(["--context", crate::flavor::CONTEXT.get()])
         .args(args)
         .env_remove("DOCKER_HOST")
         .env_remove("DOCKER_CONTEXT");
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result<()> {
+    use std::io::Write as _;
+    crate::setup_win::heal_quietly();
+    let mut cmd = command(args)?;
     if stdin_bytes.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }
