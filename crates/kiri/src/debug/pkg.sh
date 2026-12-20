@@ -357,7 +357,7 @@ by_mise() {
     echo "mise $mise ${where##*/}"
     for file in "${bins[@]}"; do expose "$file" && echo "${file##*/}"; done
   } | publish "$state"
-  # A privileged target's session has no volume to keep it in.
+  # A privileged target's session, and a pod's, have no volume to keep it in.
   mountpoint -q $tools && file= || file=", for this session only"
   if [ -n "$tty" ]; then
     echo "$good $mise ${where##*/} ${dim}from mise${file:-, kept for later sessions}$off" >&2

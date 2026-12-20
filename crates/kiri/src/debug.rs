@@ -1,10 +1,10 @@
-//! `kiri debug`: a toolbox shell beside a container or in an image,
+//! `kiri debug`: a toolbox shell beside a container or a pod, or in an image,
 //! also one with no shell of its own (distroless, scratch) or one that has
 //! stopped.
 //!
 //! Every engine call is the docker CLI's (docker.rs): it is the one way that
 //! works over the Unix socket and the Windows pipe and has a real console on
-//! Windows. The toolbox is Kiri's own (`toolbox`).
+//! Windows. The toolbox is Kiri's own (`toolbox`), pods are `pod`'s.
 //!
 //! The debug container always joins the PID and network namespaces of another,
 //! whose process 1 has the target's root at `/proc/1/root`:
@@ -22,6 +22,7 @@ macro_rules! say {
     }};
 }
 
+mod pod;
 mod toolbox;
 
 use std::fs::File;
@@ -36,6 +37,7 @@ use serde_json::Value;
 use crate::client;
 
 pub(crate) const USAGE: &str = "usage: kiri debug [--tools NAME[@VERSION]]... [--rebuild] CONTAINER|IMAGE [-- CMD...]
+       kiri debug [--rebuild] k8s://POD | k8s://NAMESPACE/POD[/CONTAINER] [-- CMD...]
 A name is a container's, else an image's; container://NAME and image://REF say which.
 Kiri's toolbox has `pkg` to install more, kept for later sessions; --toolbox REF debugs with another image instead.";
 
@@ -61,8 +63,10 @@ const CONFIGURED: &str = "/.kiri-target-env";
 /// What the debug container runs, in Kiri's toolbox and any other: the command
 /// given, else a shell, with `in-target` at hand: bash or sh started in
 /// `/target`, or zsh where the target works, at a terminal in a toolbox set up
-/// for it. Nothing of the target's is sourced.
-const PRELUDE: &str = r#"ls "$KIRI_DEBUG_ROOT/" >/dev/null 2>&1 || echo "kiri: can't read $KIRI_DEBUG_ROOT: the host's security policy denies it" >&2
+/// for it. Its PID stays behind for a pod's `END`. Nothing of the target's is
+/// sourced.
+const PRELUDE: &str = r#"{ echo $$ >/tmp/kiri-debug.pid; } 2>/dev/null
+ls "$KIRI_DEBUG_ROOT/" >/dev/null 2>&1 || echo "kiri: can't read $KIRI_DEBUG_ROOT: the host's security policy or the pod's user denies it" >&2
 [ -h /target ] || rmdir /target 2>/dev/null
 { [ -d /target ] && [ ! -h /target ]; } || ln -sfn "$KIRI_DEBUG_ROOT" /target 2>/dev/null
 d=/usr/local/bin
@@ -310,6 +314,7 @@ enum Target {
     Word(String),
     Container(String),
     Image(String),
+    Pod { namespace: String, pod: String, container: Option<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -358,12 +363,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             _ => target = Some(parse_target(a)?),
         }
     }
-    let target = target.ok_or("name a container or an image")?;
+    let target = target.ok_or("name a container, an image or a pod")?;
     if rebuild && toolbox.is_some() {
         return Err("--rebuild makes Kiri's own toolbox anew: not with --toolbox".into());
     }
     if !tools.is_empty() && toolbox.is_some() {
         return Err("--tools installs with Kiri's toolbox: not with --toolbox".into());
+    }
+    if !tools.is_empty() && matches!(target, Target::Pod { .. }) {
+        return Err("--tools is not for pods: run `pkg install` in the session".into());
     }
     let cmd = args.get(end + 1..).unwrap_or_default().to_vec();
     Ok(Parsed::Run(Options { toolbox, rebuild, tools, target, cmd }))
@@ -381,7 +389,29 @@ fn parse_target(word: &str) -> Result<Target, String> {
     if let Some(rest) = word.strip_prefix("image://") {
         return named(rest, Target::Image);
     }
-    named(word, Target::Word)
+    let Some(rest) = word.strip_prefix("k8s://") else {
+        return named(word, Target::Word);
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (namespace, pod, container) = match parts[..] {
+        [pod] => ("default", pod, None),
+        [namespace, pod] => (namespace, pod, None),
+        [namespace, pod, container] => (namespace, pod, Some(container)),
+        _ => return Err(format!("{word:?} is not k8s://POD or k8s://NAMESPACE/POD[/CONTAINER]")),
+    };
+    // Kubernetes' own rules: a label for namespaces and containers, a
+    // subdomain for pods.
+    let valid = |s: &str, max: usize, dots: bool| {
+        let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        s.len() <= max
+            && edge(s.chars().next())
+            && edge(s.chars().last())
+            && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || (dots && c == '.'))
+    };
+    if !valid(namespace, 63, false) || !valid(pod, 253, true) || container.is_some_and(|c| !valid(c, 63, false)) {
+        return Err(format!("{word:?} has a name Kubernetes doesn't allow"));
+    }
+    Ok(Target::Pod { namespace: namespace.into(), pod: pod.into(), container: container.map(str::to_owned) })
 }
 
 /// What `docker container inspect` says of a target, and what it asks for.
@@ -559,7 +589,7 @@ struct Toolbox {
 }
 
 /// What Kiri's toolbox is told of a session at a terminal; what is piped in or
-/// out stays as it was. `kind` is `container`, `snapshot` or `image`.
+/// out stays as it was. `kind` is `container`, `snapshot`, `image` or `pod`.
 /// With no `command`, Kiri's shell starts, which shows these and greets in place
 /// of `banner`.
 fn shell_env(kind: &str, image: &str, tty: bool, command: bool) -> Vec<String> {
@@ -810,11 +840,11 @@ fn finish(mut child: Child) -> io::Result<Vec<u8>> {
     Err(io::Error::other(complaint(&err).unwrap_or_else(|| format!("docker failed ({status})"))))
 }
 
-/// Docker's error without its prefix.
+/// docker's or kubectl's error, without their own prefixes.
 fn complaint(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim();
-    let text = text.strip_prefix("Error response from daemon: ").or_else(|| text.strip_prefix("Error: ")).unwrap_or(text);
+    let text = text.strip_prefix("Error response from daemon: ").or_else(|| text.strip_prefix("Error: ")).or_else(|| text.strip_prefix("error: ")).unwrap_or(text);
     // `docker start` adds its own line after the engine's.
     let text = text.lines().filter(|l| !l.trim_start_matches("Error: ").starts_with("failed to start containers:")).collect::<Vec<_>>().join("\n");
     (!text.is_empty()).then_some(text)
@@ -933,8 +963,9 @@ fn commit<S: AsRef<str>>(args: &[S]) -> io::Result<String> {
     make(args).inspect(|id| record(id))
 }
 
-/// What Kiri made that a later run may delete. Image labels can't say so:
-/// an image or a build made from one of Kiri's carries them too.
+/// What Kiri made that a later run may delete: image ids, and names in the
+/// node's containerd. Their labels can't say so: an image or a build made from
+/// one of Kiri's carries them too.
 fn record_path() -> Option<PathBuf> {
     crate::data_dir().map(|dir| dir.join("debug-made"))
 }
@@ -1038,6 +1069,8 @@ impl Drop for Lock {
 /// The lock builds of the toolbox take in turn, and label what they make with.
 /// Never removed: a third could then come in beside one still waiting on it.
 const BUILDING: &str = "kiri-debug-build";
+/// The same for loads of the toolbox into the node.
+const LOADING: &str = "kiri-debug-load";
 
 /// Waits for the lock `name`, which one kiri at a time holds, saying whose it
 /// waits for. The lock goes with the file. `None` where it can't be had.
@@ -1141,14 +1174,27 @@ fn sweep() {
             }
         }
     }
+    sweep_loaded(&ours);
     if let Ok(names) = bounded(&["ps", "-a", "--format", "{{.Names}}"]) {
         sweep_locks(&lock_dir(), &String::from_utf8_lossy(&names));
     }
 }
 
+/// The name a load into the node gives the toolbox for as long as it lasts, if
+/// a killed one left it.
+fn sweep_loaded(ours: &impl Fn(&str) -> bool) {
+    let Ok(list) = bounded(&["image", "ls", "--no-trunc", "--format", "{{.Tag}} {{.ID}}", toolbox::REPOSITORY]) else { return };
+    let list = String::from_utf8_lossy(&list);
+    let mut left = list.lines().filter_map(|l| l.split_once(' ')).filter(|(tag, id)| toolbox::tag_kind(tag) == Some(true) && ours(id)).peekable();
+    // Not while one loads.
+    if left.peek().is_some() && shared_lock(LOADING).filter(|file| file.try_lock().is_ok()).is_some() {
+        left.for_each(|(tag, _)| drop_image(&format!("{}:{tag}", toolbox::REPOSITORY)));
+    }
+}
+
 /// The lock files in `dir` of sessions that are gone and have no container
 /// left (`containers`: every one's name). A young one may still be being
-/// locked.
+/// locked. A pod's are not these: they are how its orphans are found.
 fn sweep_locks(dir: &std::path::Path, containers: &str) {
     let Ok(files) = std::fs::read_dir(dir) else { return };
     for file in files.flatten() {
@@ -1324,6 +1370,7 @@ fn resolve(target: &Target, inspect: impl Fn(&str) -> io::Result<Value>) -> io::
             Err(e) if e.to_string().contains("No such container") => Ok(Found::Image(word.clone())),
             Err(e) => Err(e),
         },
+        Target::Pod { .. } => Err(io::Error::other("a pod is not a container")),
     }
 }
 
@@ -1520,7 +1567,10 @@ fn session(options: &Options) -> io::Result<i32> {
     crate::setup_win::heal_quietly();
     catch_signals();
     sweep();
-    debug_local(options, tty)
+    match &options.target {
+        Target::Pod { namespace, pod, container } => pod::debug(namespace, pod, container.as_deref(), options, tty),
+        _ => debug_local(options, tty),
+    }
 }
 
 /// `kiri debug`; returns the process's exit code.
@@ -1625,6 +1675,7 @@ mod tests {
             &["--tools", "a*", "web"],
             &["--tools", "$(x)", "web"],
             &["--tools", "rg", "--toolbox", "alpine", "web"],
+            &["--tools", "rg", "k8s://web"],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");
         }
@@ -1683,6 +1734,18 @@ mod tests {
             assert!(parse(&words(&[bad])).is_err(), "{bad}");
         }
         assert!(USAGE.contains("container://NAME and image://REF"), "{USAGE}");
+    }
+
+    #[test]
+    fn pods_are_named_by_one_two_or_three_parts() {
+        let pod = |ns: &str, p: &str, c: Option<&str>| Target::Pod { namespace: ns.into(), pod: p.into(), container: c.map(str::to_owned) };
+        assert_eq!(run_of(&["k8s://web-1"]).target, pod("default", "web-1", None));
+        assert_eq!(run_of(&["k8s://shop/web.v2"]).target, pod("shop", "web.v2", None));
+        assert_eq!(run_of(&["k8s://shop/web/nginx"]).target, pod("shop", "web", Some("nginx")));
+        for bad in ["k8s://", "k8s://a/b/c/d", "k8s://a//c", "k8s://shop/-web", "k8s://shop/web/--x", "k8s://Shop/web", "k8s://a.b/web", "k8s://ns/we b", "k8s://ns/w$(x)"] {
+            assert!(parse(&words(&[bad])).is_err(), "{bad}");
+        }
+        assert!(USAGE.contains("k8s://POD | k8s://NAMESPACE/POD[/CONTAINER]"), "one part is a pod, never POD/CONTAINER: {USAGE}");
     }
 
     #[test]
@@ -1891,8 +1954,8 @@ mod tests {
             file
         };
         let (gone, held, young, used) = ("kiri-debug-00000000000a", "kiri-debug-00000000000b", "kiri-debug-00000000000c", "kiri-debug-00000000000d");
-        // The build lock stays.
-        let kept = [BUILDING, "other"];
+        // Not a session's: the builds' and loads', and a pod's.
+        let kept = [BUILDING, LOADING, "kiri-debug-00000000000a-pod", "other"];
         for name in kept.iter().chain(&[gone, used]) {
             file(name);
         }
@@ -1923,8 +1986,9 @@ mod tests {
     }
 
     #[test]
-    fn docker_errors_lose_their_prefixes() {
+    fn dockers_and_kubectls_errors_lose_their_prefixes() {
         assert_eq!(complaint(b"Error response from daemon: No such container: x\n").as_deref(), Some("No such container: x"));
+        assert_eq!(complaint(b"error: pods \"x\" not found").as_deref(), Some("pods \"x\" not found"));
         assert_eq!(complaint(b" \n"), None);
         assert_eq!(complaint(b"Error response from daemon: no such mount\nError: failed to start containers: ab12\n").as_deref(), Some("no such mount"));
     }
@@ -2020,6 +2084,7 @@ mod tests {
     pub(super) fn sh(dir: &std::path::Path, script: &str, args: &[&str], env: &[(&str, &str)], input: &str) -> (String, String) {
         let at = dir.display();
         let script = script
+            .replace("/tmp/kiri-debug.pid", &format!("{at}/pid"))
             .replace("/tmp/kiri-bin", &format!("{at}/kiri-bin"))
             .replace("/usr/local/bin", &format!("{at}/bin"))
             .replace("/target", &format!("{at}/target"));
@@ -2058,6 +2123,10 @@ mod tests {
         let dir = scripts_folder();
         let (out, err) = sh(&dir, PRELUDE, &[], &[], "echo piped-$((6*7))\n");
         assert_eq!((out.as_str(), err.as_str()), ("piped-42\n", ""));
+        // The PID left behind is the command's.
+        let (out, _) = sh(&dir, PRELUDE, &["sh", "-c", "echo $$; cat \"$0\"", &dir.join("pid").display().to_string()], &[], "");
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.len() == 2 && lines[0] == lines[1], "{out}");
         assert_eq!(std::fs::read_link(dir.join("target")).unwrap().to_str(), Some("/"));
         let (out, _) = sh(&dir, PRELUDE, &["sh", "-c", "echo \"$PS1|$PROMPT_COMMAND\"; command -v in-target"], &[], "");
         let prompt = "[kiri debug web] \\w \\$ ";
@@ -2074,7 +2143,7 @@ mod tests {
         assert_ne!(out, "/\n");
         let (out, err) = sh(&dir, PRELUDE, &["echo", "on"], &[("KIRI_DEBUG_ROOT", "/kiri-no-such-root")], "");
         assert_eq!(out, "on\n");
-        assert!(err.contains("security policy"), "{err}");
+        assert!(err.contains("security policy or the pod's user"), "{err}");
         // What --tools asked for comes back first, out of the command's way.
         stub_program(&dir.join("bin/pkg"), "#!/bin/sh\necho \"pkg $*\"\n");
         let (out, err) = sh(&dir, PRELUDE, &["echo", "on"], &[("KIRI_DEBUG_TOOLS", "rg node@22")], "");
@@ -2135,7 +2204,7 @@ mod tests {
             lines
         };
         assert_eq!(read(&dir), ["DECLARED=yes", "PATH=/usr/bin:/bin"]);
-        // Neither: a shell's usual PATH.
+        // Neither, as in a pod: a shell's usual PATH.
         std::fs::remove_file(dir.join("configured")).unwrap();
         assert_eq!(read(&dir), ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]);
         // At a terminal TERM is the session's, not what the target was started with.

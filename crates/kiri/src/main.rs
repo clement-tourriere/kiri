@@ -95,6 +95,8 @@ mod hostaccess;
 #[cfg(any(target_os = "macos", windows))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod import;
+/// The node container, also used by `kiri debug` on Windows.
+pub(crate) const K8S_NODE: &str = "kiri-k8s";
 #[cfg(unix)]
 mod k8s;
 // kubectl's own file, which `kiri k8s` puts its context in.
@@ -199,7 +201,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
     "       kiri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
     "       kiri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
-    "       kiri debug CONTAINER|IMAGE [-- CMD...]   a shell with tools",
+    "       kiri debug CONTAINER|IMAGE|k8s://POD [-- CMD...]   a shell with tools",
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri machine create NAME [--distro D] | list | shell NAME | stop | delete NAME",

@@ -215,6 +215,14 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   - The helper containers and snapshots go away on exit. A later run cleans
     up after a killed session. Kiri returns the command's exit code or 125
     for its own errors.
+  - `kiri debug k8s://POD` uses the default namespace in Kiri's own cluster.
+    Use `k8s://NAMESPACE/POD[/CONTAINER]` to choose another. Kiri loads its
+    toolbox into the node. With `--toolbox REF` the cluster pulls the image,
+    which needs `/bin/sh` and `sleep`.
+    The ephemeral container follows the pod's security context. Changes to
+    the target are real. Pods with `hostPID` or `shareProcessNamespace` are
+    refused. There is no tools volume or `--tools`. The session ends the
+    ephemeral container, but its record stays until the pod is deleted.
 - **Linux machines**: `kiri machine create dev --distro ubuntu` and
   `kiri machine shell dev` — your user, sudo, and `/Users` at the same path;
   with `--image`, an image user that already has your uid and a home of its

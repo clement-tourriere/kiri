@@ -4011,6 +4011,22 @@ if [ "${K8S:-0}" = 1 ]; then
   # The pods' images come from KIRI_TEST_REGISTRY. k3s itself (rancher/k3s) is
   # the one image a run still pulls from Docker Hub: `kiri k8s start` pulls it.
   t k8s-deploy "successfully rolled out" bash -c "env HOME=$KH kubectl --context $KCTX create deployment web --image=$KIRI_REG/nginx:alpine >/dev/null && env HOME=$KH kubectl --context $KCTX rollout status deploy/web --timeout=120s"
+  # kiri debug on that pod, with alpine from the registry as its toolbox; the
+  # last check with Kiri's own, which is put in the node.
+  KPOD=$(env HOME="$KH" kubectl --context $KCTX get pod -l app=web -o name 2>/dev/null | head -1); KPOD=${KPOD#pod/}
+  KDBG="$KQ debug --toolbox $KIRI_REG/alpine:latest"
+  t k8s-debug "worker_processes" bash -c "$KDBG k8s://$KPOD -- cat /proc/1/root/etc/nginx/nginx.conf < /dev/null"
+  t k8s-debug-literal-dollar '$(HOSTNAME) $HOME' bash -c "$KDBG k8s://default/$KPOD -- echo '\$(HOSTNAME)' '\$HOME' < /dev/null"
+  code k8s-debug-exit-code 7 bash -c "$KDBG k8s://default/$KPOD/nginx -- sh -c 'exit 7' < /dev/null"
+  # Printed after a wait: an attach made too late would lose it.
+  t k8s-debug-late-output "[late-output]" bash -c "echo \"[\$($KDBG k8s://$KPOD -- sh -c 'sleep 3; echo late-output' < /dev/null 2>/dev/null)]\""
+  t k8s-debug-target "worker_processes" bash -c "$KDBG k8s://$KPOD -- in-target cat /etc/nginx/nginx.conf < /dev/null"
+  # Kiri's toolbox, built here if need be and put in the node: never pulled.
+  dbg_keep
+  needs network t k8s-debug-toolbox "Never /usr/bin/strace in-kiri-toolbox" bash -c "p=\$($KQ debug k8s://$KPOD -- sh -c 'command -v strace && echo in-kiri-toolbox' < /dev/null 2>/dev/null); echo \$(env HOME=$KH kubectl --context $KCTX get pod $KPOD -o jsonpath='{.spec.ephemeralContainers[-1].imagePullPolicy}') \$p"
+  dbg_restore
+  # Each session's debug container ends with it.
+  t k8s-debug-containers-end "running=[]" bash -c "for i in \$(seq 10); do r=\$(env HOME=$KH kubectl --context $KCTX get pod $KPOD -o jsonpath='{.status.ephemeralContainerStatuses[*].state.running}'); [ -z \"\$r\" ] && break; sleep 1; done; echo \"running=[\$r]\""
   # CoreDNS may still be starting: ask a few times, as a client would.
   t k8s-service-dns "Welcome to nginx" bash -c "env HOME=$KH kubectl --context $KCTX expose deploy web --port 80 >/dev/null; for i in 1 2 3 4 5 6; do out=\$(env HOME=$KH kubectl --context $KCTX run t\$i --rm -i --restart=Never --image=$KIRI_REG/alpine:latest -- wget -qO- -T 5 http://web.default.svc.cluster.local 2>/dev/null); echo \"\$out\" | grep -q Welcome && break; sleep 3; done; echo \"\$out\""
   t k8s-loadbalancer "Welcome to nginx" bash -c "env HOME=$KH kubectl --context $KCTX expose deploy web --name web-lb --type=LoadBalancer --port 18091 --target-port 80 >/dev/null; for i in \$(seq 60); do curl -s -m 2 http://localhost:18091 | grep -q Welcome && break; sleep 2; done; curl -s -m 2 http://localhost:18091"

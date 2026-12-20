@@ -27,7 +27,7 @@ pub(crate) const PINNED_CONFIGS: [&str; 2] = [
 /// Default k3s image tag shown in Settings → Kubernetes.
 pub(crate) const DEFAULT_VERSION: &str = IMAGE.1;
 /// The node container; the window reads the cluster through it.
-pub(crate) const NAME: &str = "kiri-k8s";
+pub(crate) use crate::K8S_NODE as NAME;
 const VOLUME: &str = "kiri-k8s";
 /// Removes `kiri-k8s` along with the three anonymous volumes `rancher/k3s`
 /// declares (`/var/lib/cni`, `/var/lib/kubelet`, `/var/log`), while leaving the

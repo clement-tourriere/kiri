@@ -13,7 +13,7 @@ use super::{
 use crate::cli_pins::{DEBUG_ALPINE, DEBUG_ALPINE_LAYERS, DEBUG_PACKAGES, alpine_minirootfs_url};
 
 /// `.invalid` never resolves: a missing toolbox is never pulled.
-const REPOSITORY: &str = "kiri.invalid/debug-toolbox";
+pub(super) const REPOSITORY: &str = "kiri.invalid/debug-toolbox";
 pub(super) const TOOLBOX_LABEL: &str = "dev.kiri.toolbox";
 /// Keeps what `pkg` installs between sessions, where the toolbox looks for it.
 const VOLUME: &str = "kiri-debug-tools";
@@ -63,7 +63,9 @@ sort -u >/etc/kiri/commands || exit
 # What the toolbox has: a package kept in a session takes only the rest.
 apk info >/etc/kiri/packages || exit
 [ "$(wc -l </etc/kiri/commands)" -ge 5000 ] || { echo "kiri: Alpine's index gave no table of commands" >&2; exit 1; }
-rm -rf /var/cache/apk/*"#;
+rm -rf /var/cache/apk/* &&
+# In the image, for a pod's user that may not make it.
+ln -sn /proc/1/root /target"#;
 /// Run after `BUILD`: mise's tools that are not for this machine, none if its
 /// registry can't be read, and what the session's zsh loads, made ready.
 const SHELL: &str = r#"arch=$(apk --print-arch)
@@ -229,10 +231,18 @@ pub(super) fn install(toolbox: &str, tools: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a build gives a tag of this form.
-fn build_tag(tag: &str) -> bool {
-    let Some((release, recipe)) = tag.split_once('-') else { return false };
-    release.starts_with(|c: char| c.is_ascii_digit()) && recipe.len() == 8 && recipe.bytes().all(|b| b.is_ascii_hexdigit())
+/// Whether `tag` is one a build gives (`release-recipe`), or a load into the
+/// node (`release-recipe-id`): `Some(true)` for the latter.
+pub(super) fn tag_kind(tag: &str) -> Option<bool> {
+    let hex = |s: &str, length| s.len() == length && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = tag.split('-');
+    let (release, recipe) = (parts.next()?, parts.next()?);
+    let loaded = match (parts.next(), parts.next()) {
+        (None, _) => false,
+        (Some(id), None) if hex(id, 12) => true,
+        _ => return None,
+    };
+    (release.starts_with(|c: char| c.is_ascii_digit()) && hex(recipe, 8)).then_some(loaded)
 }
 
 /// Removes the toolboxes Kiri made of older recipes, never by force: one in
@@ -247,7 +257,7 @@ fn remove_older(current: &str) {
         Some((words.next()?, words.next()?, words.next()?))
     }) {
         // A name of another shape is someone's own, on Kiri's image or not.
-        if keep.as_deref() == Some(id) || repository != REPOSITORY || !build_tag(tag) || !ours(id) {
+        if keep.as_deref() == Some(id) || repository != REPOSITORY || tag_kind(tag).is_none() || !ours(id) {
             continue;
         }
         drop_image(&format!("{repository}:{tag}"));
@@ -301,12 +311,13 @@ mod tests {
         let build = BUILD
             .replace("/var/cache/apk", &format!("{at}/cache"))
             .replace("/etc/kiri/commands", &format!("{at}/commands"))
-            .replace("/etc/kiri/packages", &format!("{at}/packages"));
+            .replace("/etc/kiri/packages", &format!("{at}/packages"))
+            .replace(" /target", &format!(" {at}/target"));
         let index = |packages: u32| {
             let body: String = (0..packages).map(|n| format!("P:pkg{n}\np:so:x=1 cmd:tool{n}=1.0-r0\n\n")).collect();
             std::fs::create_dir_all(dir.join("cache")).unwrap();
             std::fs::write(dir.join("APKINDEX"), format!("P:bind-tools\np:cmd:dig=9 cmd:nsupdate\n\n{body}")).unwrap();
-            format!("tar -czf '{at}/cache/APKINDEX.1.tar.gz' -C '{at}' APKINDEX\n{build}")
+            format!("rm -f '{at}/target'\ntar -czf '{at}/cache/APKINDEX.1.tar.gz' -C '{at}' APKINDEX\n{build}")
         };
         let (code, out) = bash(&dir, &index(5000), &[]);
         assert_eq!(code, 0, "{out}");
@@ -839,10 +850,11 @@ esac"#
     }
 
     #[test]
-    fn only_a_builds_name_is_kiris() {
-        assert!(build_tag(&tag()));
+    fn only_a_builds_or_a_loads_name_is_kiris() {
+        assert_eq!(tag_kind(&tag()), Some(false));
+        assert_eq!(tag_kind(&format!("{}-0123456789ab", tag())), Some(true));
         for theirs in ["mine", "latest", "3.24.3", "3.24.3-mine", "v3-0123abcd", "3.24.3-0123abcd-dev", "3.24.3-0123abcd-0123456789ab-x", "<none>"] {
-            assert!(!build_tag(theirs), "{theirs}");
+            assert_eq!(tag_kind(theirs), None, "{theirs}");
         }
     }
 

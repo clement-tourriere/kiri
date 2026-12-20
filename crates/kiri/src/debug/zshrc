@@ -531,6 +531,7 @@ if [[ -n ${KIRI_DEBUG_GREET-} ]]; then
     local state='your changes are made in the running container' files="the container's own /" word="$_k[real]● real" tools
     case ${KIRI_DEBUG_KIND-} in
       paused) state='your changes are made in the container, which is paused' ;;
+      pod) state="your changes are made in the pod's container" ;;
       snapshot) state='a copy of the stopped container: changes are discarded when you leave' files="the copy's /" ;;
       image) state='a copy of the image: changes are discarded when you leave' files="the image's /" ;;
     esac
